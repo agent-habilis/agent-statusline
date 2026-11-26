@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
-  "description": "Powerline-style statuslines for Claude Code, Cursor Agent CLI, and pi.",
+  "description": "Powerline-style statuslines for Claude Code, Antigravity CLI (agy), Cursor Agent CLI, and pi.",
   "scripts": {
     "plug": "bun run scripts/plug.ts",
     "unplug": "bun run scripts/unplug.ts",

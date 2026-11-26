@@ -1,11 +1,14 @@
 #!/usr/bin/env bun
-// unplug.ts — remove the claude-statusline.ts symlink and the statusLine
-// config from ~/.claude/settings.json, and the pi extensions symlink.
+// unplug.ts — remove the claude-statusline.ts and agy-statusline.ts symlinks
+// and their statusLine configs, plus the pi extensions symlink.
 import * as fs from 'node:fs';
 
 const CLAUDE_DIR = `${process.env.HOME}/.claude`;
 const DST = `${CLAUDE_DIR}/claude-statusline.ts`;
 const SETTINGS = `${CLAUDE_DIR}/settings.json`;
+const AGY_DIR = `${process.env.HOME}/.gemini/antigravity-cli`;
+const AGY_DST = `${AGY_DIR}/agy-statusline.ts`;
+const AGY_SETTINGS = `${AGY_DIR}/settings.json`;
 const PI_DST = `${process.env.HOME}/.pi/agent/extensions/statusline.ts`;
 
 // Remove the symlink (only if it is a symlink). Also clean up the legacy
@@ -15,6 +18,7 @@ for (const path of [
   DST,
   `${CLAUDE_DIR}/statusline.sh`,
   `${CLAUDE_DIR}/statusline.ts`,
+  AGY_DST,
   PI_DST,
 ]) {
   try {
@@ -30,13 +34,15 @@ for (const path of [
   }
 }
 
-// Remove the statusLine key from settings.json.
-const file = Bun.file(SETTINGS);
-if (await file.exists()) {
-  const cfg = await file.json();
-  delete cfg.statusLine;
-  await Bun.write(SETTINGS, `${JSON.stringify(cfg, null, 2)}\n`);
-  console.log(`Removed statusLine config from ${SETTINGS}`);
+// Remove the statusLine key from settings.json files.
+for (const settingsPath of [SETTINGS, AGY_SETTINGS]) {
+  const file = Bun.file(settingsPath);
+  if (await file.exists()) {
+    const cfg = await file.json();
+    delete cfg.statusLine;
+    await Bun.write(settingsPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    console.log(`Removed statusLine config from ${settingsPath}`);
+  }
 }
 
 console.log('\nDone! Statusline has been removed; run /reload in pi.');
