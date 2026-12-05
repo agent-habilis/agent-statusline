@@ -154,14 +154,32 @@ describe('role segment', () => {
     }
   }
 
-  test('shows the node and graph with their icons', () => {
-    const plain = renderWithNode({ pid: process.pid, node: 'worker', node_icon: 'N', graph: 'dev-team', graph_icon: 'G' });
-    expect(plain).toContain(` N worker ${pillRight} G dev-team ${pillRight}`);
+  const graphNode = { node: 'worker', node_icon: 'N', graph: 'dev-team', graph_icon: 'G' };
+
+  test('shows the node and the instance name with their icons, not the graph template', () => {
+    const plain = renderWithNode({ pid: process.pid, ...graphNode, name: 'a3f9c1d' });
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d ${pillRight}`);
+    expect(plain).not.toContain('dev-team');
+  });
+
+  test('shows only the node for a graph node without an instance name', () => {
+    const plain = renderWithNode({ pid: process.pid, ...graphNode });
+    expect(plain).toContain(` N worker ${pillRight}`);
+    expect(plain).not.toContain('dev-team');
+    expect(plain).not.toContain('undefined');
+  });
+
+  test('shows the new instance name on the render after a rename', () => {
+    renderWithNode({ pid: process.pid, ...graphNode, name: 'a3f9c1d' });
+    const plain = renderWithNode({ pid: process.pid, ...graphNode, name: 'renamed' });
+    expect(plain).toContain(` G renamed ${pillRight}`);
+    expect(plain).not.toContain('a3f9c1d');
   });
 
   test('shows only the node for a node outside a graph', () => {
-    const plain = renderWithNode({ pid: process.pid, node: 'solo', node_icon: 'N' });
+    const plain = renderWithNode({ pid: process.pid, node: 'solo', node_icon: 'N', name: 'mine' });
     expect(plain).toContain(` N solo ${pillRight}`);
+    expect(plain).not.toContain('mine');
     expect(plain).not.toContain('undefined');
   });
 });
@@ -197,7 +215,7 @@ describe('role segment counts', () => {
       gossipFile,
       JSON.stringify({ gossip: gossipId, nickname: 'me', name: 'fin-lion', peer_count: 3, ready: true, last_updated: Math.floor(Date.now() / 1000) }),
     );
-    fs.writeFileSync(nodeFile, JSON.stringify({ node: 'worker', node_icon: 'N', graph: 'squad', graph_icon: 'G' }));
+    fs.writeFileSync(nodeFile, JSON.stringify({ node: 'worker', node_icon: 'N', graph: 'squad', graph_icon: 'G', name: 'a3f9c1d' }));
     try {
       return stripAnsi(render(session, { PATH: `${binDir}:${process.env.PATH}`, STATUSLINE_DEBUG_COLS: '400' }));
     } finally {
@@ -210,7 +228,7 @@ describe('role segment counts', () => {
 
   test('counts the agents in the same node and the peers of the graph', () => {
     const plain = withPeers({ me: inGraph('worker'), a: inGraph('advisor'), b: inGraph('advisor') });
-    expect(plain).toContain(` N worker ${pillRight} G squad 3 ${pillRight}`);
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d 3 ${pillRight}`);
   });
 
   test('does not count a peer that is absent', () => {
@@ -218,12 +236,12 @@ describe('role segment counts', () => {
       { me: inGraph('worker'), a: inGraph('worker'), b: inGraph('advisor') },
       ['a'],
     );
-    expect(plain).toContain(` N worker ${pillRight} G squad 2 ${pillRight}`);
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d 2 ${pillRight}`);
   });
 
   test('does not count a peer of another graph', () => {
     const plain = withPeers({ me: inGraph('worker'), a: { ...inGraph('worker'), hash: 'h2' } });
-    expect(plain).toContain(` N worker ${pillRight} G squad 1 ${pillRight}`);
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d 1 ${pillRight}`);
   });
 
   test('shows the position of this peer when the node has more than one peer', () => {
@@ -232,7 +250,7 @@ describe('role segment counts', () => {
       a: inGraph('worker', 10),
       b: inGraph('worker', 30),
     });
-    expect(plain).toContain(` N worker 2/3 ${pillRight} G squad 3 ${pillRight}`);
+    expect(plain).toContain(` N worker 2/3 ${pillRight} G a3f9c1d 3 ${pillRight}`);
   });
 
   test('closes the hole when a peer before this peer leaves', () => {
@@ -240,7 +258,7 @@ describe('role segment counts', () => {
       { me: inGraph('worker', 30), a: inGraph('worker', 10), b: inGraph('worker', 20) },
       ['b'],
     );
-    expect(plain).toContain(` N worker 2/2 ${pillRight} G squad 2 ${pillRight}`);
+    expect(plain).toContain(` N worker 2/2 ${pillRight} G a3f9c1d 2 ${pillRight}`);
   });
 
   test('keeps the position when a new peer joins', () => {
@@ -273,7 +291,7 @@ describe('role segment counts', () => {
 
   test('shows no numbers when agent-gossip fails', () => {
     const plain = renderWithMeta(null);
-    expect(plain).toContain(` N worker ${pillRight} G squad ${pillRight}`);
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d ${pillRight}`);
   });
 });
 
@@ -330,6 +348,74 @@ describe('gossip segment', () => {
     expect(plain).toContain(' #live-room 3 ');
     expect(plain).not.toContain('old-nick');
     expect(plain).not.toContain('other-nick');
+  });
+
+  describe('MCP plugin session files', () => {
+    const mcpDir = `/tmp/agent-gossip-${process.getuid!()}/mcp-sessions`;
+    const uuid = '81247078-2d8a-402b-aec5-26dfddbe709b';
+    const pid = process.pid;
+    const state = (nickname: string, name: string, extra: Record<string, unknown> = {}) =>
+      JSON.stringify({
+        nickname,
+        name,
+        peer_count: 2,
+        ready: true,
+        owner_pid: pid,
+        last_updated: Math.floor(Date.now() / 1000),
+        ...extra,
+      });
+    const renderWith = (files: Record<string, string>): string => {
+      fs.mkdirSync(mcpDir, { recursive: true });
+      fs.mkdirSync(sessionsDir, { recursive: true });
+      for (const [path, body] of Object.entries(files)) fs.writeFileSync(path, body);
+      try {
+        return stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' }));
+      } finally {
+        for (const path of Object.keys(files)) fs.rmSync(path, { force: true });
+      }
+    };
+
+    test('reads p<pid>_<start>-m<mcpPid>_<start>-<uuid>.json', () => {
+      const plain = renderWith({
+        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.json`]: state('link-crypt', 'knowledge-sync'),
+      });
+      expect(plain).toContain(' <link-crypt> ');
+      expect(plain).toContain(' #knowledge-sync 2 ');
+    });
+
+    test('reads the older p<pid>-<uuid>.json form', () => {
+      const plain = renderWith({ [`${mcpDir}/p${pid}-${uuid}.json`]: state('old-form', 'room') });
+      expect(plain).toContain(' <old-form> ');
+    });
+
+    test('ignores non-json siblings, lookalike pids and a foreign owner_pid', () => {
+      const plain = renderWith({
+        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.key`]: state('key-nick', 'room'),
+        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.run`]: 'not json',
+        [`${mcpDir}/p${pid}0_1000-m1_2000-${uuid}.json`]: state('lookalike-nick', 'room'),
+        [`${mcpDir}/p${pid}_3000-m1_4000-${uuid}.json`]: state('foreign-nick', 'room', { owner_pid: 1 }),
+      });
+      expect(plain).not.toContain('key-nick');
+      expect(plain).not.toContain('lookalike-nick');
+      expect(plain).not.toContain('foreign-nick');
+    });
+
+    test('prefers the freshest file across sessions/ and mcp-sessions/', () => {
+      const now = Math.floor(Date.now() / 1000);
+      const mcpFresh = renderWith({
+        [`${sessionsDir}/${pid}-1000.json`]: state('cli-nick', 'cli-room', { last_updated: now - 60 }),
+        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.json`]: state('mcp-nick', 'mcp-room', { last_updated: now }),
+      });
+      expect(mcpFresh).toContain(' <mcp-nick> ');
+      expect(mcpFresh).not.toContain('cli-nick');
+
+      const cliFresh = renderWith({
+        [`${sessionsDir}/${pid}-1000.json`]: state('cli-nick', 'cli-room', { last_updated: now }),
+        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.json`]: state('mcp-nick', 'mcp-room', { last_updated: now - 60 }),
+      });
+      expect(cliFresh).toContain(' <cli-nick> ');
+      expect(cliFresh).not.toContain('mcp-nick');
+    });
   });
 });
 

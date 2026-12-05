@@ -569,10 +569,12 @@ if (currentNode && nodeEntry) {
       : '';
   const graphCountSuffix = graphCounts ? ` ${graphCounts.graphCount}` : '';
   const nodePill = `${pinkForeground}${pillLeft}${pinkBackground}${darkForeground} ${nodeIcon} ${currentNode}${nodeCountSuffix} ${reset}`;
-  const currentGraph = String(nodeState?.graph ?? '');
-  if (currentGraph) {
+  // `graph` is the template, `name` the running instance. A standalone node has
+  // a `name` but no `graph`, so it gets no graph pill.
+  const instanceName = nodeState?.graph ? String(nodeState.name ?? '') : '';
+  if (instanceName) {
     const graphIcon = String(nodeState?.graph_icon ?? roleIcon);
-    roleSegment = `${nodePill}${pinkForeground}${darkPinkBackground}${pillRight}${reset}${darkPinkBackground}${darkForeground} ${graphIcon} ${currentGraph}${graphCountSuffix} ${reset}${darkPinkForeground}${pillRight}${reset}`;
+    roleSegment = `${nodePill}${pinkForeground}${darkPinkBackground}${pillRight}${reset}${darkPinkBackground}${darkForeground} ${graphIcon} ${instanceName}${graphCountSuffix} ${reset}${darkPinkForeground}${pillRight}${reset}`;
   } else {
     roleSegment = `${nodePill}${pinkForeground}${pillRight}${reset}`;
   }

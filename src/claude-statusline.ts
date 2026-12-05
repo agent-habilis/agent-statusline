@@ -82,35 +82,53 @@ function readProcessField(field: string, processId: string): string {
 // environment.
 const gossipRuntimeBase = `/tmp/agent-gossip-${process.getuid?.() ?? ''}`;
 
-// `agent-gossip session-file --session-pid <pid>` names the per-session state
-// file `<pid>-<start>.json` (previously `<pid>.json`). Match both forms and, if
-// a reused PID ever left a stale sibling behind, prefer the freshest update.
+// Read this session's gossip state file by our PID. Two folders hold one:
+// - `sessions/`: `agent-gossip session-file --session-pid <pid>` (the /gossip:*
+//   skills) names it `<pid>-<start>.json` (previously `<pid>.json`).
+// - `mcp-sessions/`: the gossip MCP plugin names it
+//   `p<pid>_<start>-m<mcpPid>_<start>-<uuid>.json` (older form
+//   `p<pid>-<uuid>.json`). That daemon is detached (ppid 1), so the
+//   process-tree fallback can't find it; the filename is the only key.
+// Across all matches (a reused PID's stale sibling, or both a CLI and an MCP
+// gossip), prefer the freshest update. Directory reads only: no spawns.
 function readSessionGossipState(pid: string): any | null {
-  const sessionsDir = `${gossipRuntimeBase}/sessions`;
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(sessionsDir);
-  } catch {
-    return null;
-  }
-  const prefix = `${pid}-`;
-  const legacyName = `${pid}.json`;
   let best: any | null = null;
   let bestUpdated = -1;
-  for (const entry of entries) {
-    if (entry !== legacyName) {
-      if (!entry.startsWith(prefix) || !entry.endsWith('.json')) continue;
-      const startPart = entry.slice(prefix.length, -5);
-      if (!/^\d+$/.test(startPart)) continue;
-    }
-    const candidate = readJsonFile(`${sessionsDir}/${entry}`);
-    if (!candidate) continue;
+  const consider = (path: string) => {
+    const candidate = readJsonFile(path);
+    if (!candidate) return;
+    if (candidate.owner_pid !== undefined && String(candidate.owner_pid) !== pid) return;
     const updated = Number(candidate.last_updated ?? 0);
     if (updated > bestUpdated) {
       best = candidate;
       bestUpdated = updated;
     }
-  }
+  };
+
+  const sessionsDir = `${gossipRuntimeBase}/sessions`;
+  try {
+    const prefix = `${pid}-`;
+    const legacyName = `${pid}.json`;
+    for (const entry of fs.readdirSync(sessionsDir)) {
+      if (entry !== legacyName) {
+        if (!entry.startsWith(prefix) || !entry.endsWith('.json')) continue;
+        if (!/^\d+$/.test(entry.slice(prefix.length, -5))) continue;
+      }
+      consider(`${sessionsDir}/${entry}`);
+    }
+  } catch {}
+
+  const mcpDir = `${gossipRuntimeBase}/mcp-sessions`;
+  try {
+    // The delimiter after the pid keeps `p39` from matching `p3929_…`.
+    const prefixes = [`p${pid}_`, `p${pid}-`];
+    for (const entry of fs.readdirSync(mcpDir)) {
+      if (!entry.endsWith('.json')) continue;
+      if (!prefixes.some((p) => entry.startsWith(p))) continue;
+      consider(`${mcpDir}/${entry}`);
+    }
+  } catch {}
+
   return best;
 }
 
@@ -390,13 +408,16 @@ try {
 // at ~3x that cadence and is coupled to STATE_REFRESH_SECS in agent-gossip's
 // crates/agent-habilis-mesh/src/util/tuning.rs.
 //
-// Two launch styles exist: a daemon started with `--state-file
-// .../sessions/<pid>-<start>.json` (what the skills do; previously
-// `<pid>.json`) writes that per-session path (cheap to read by our own PPID),
-// while one started without it writes a default
-// `.../<gossip_prefix>/<nick>.state.json`. Prefer the PPID session file, then
-// fall back to locating the default file via the daemon process
-// (findGossipStatePath). `ready` is false until the daemon's event loop is
+// Three launch styles exist:
+// - the /gossip:* skills start the daemon with `--state-file
+//   .../sessions/<pid>-<start>.json` (previously `<pid>.json`);
+// - the gossip MCP plugin starts it with `--state-file
+//   .../mcp-sessions/p<pid>_<start>-m<mcpPid>_<start>-<uuid>.json`;
+// - a daemon started without `--state-file` writes a default
+//   `.../<gossip_prefix>/<nick>.state.json`.
+// The first two are cheap to read by our own PPID (readSessionGossipState);
+// only if neither matches, fall back to locating the default file via the
+// daemon process (findGossipStatePath). `ready` is false until the daemon's event loop is
 // serving IPC; a pre-`ready` (old-binary) file omits the field, so only an
 // explicit false hides the pill.
 const GOSSIP_STALENESS_SECONDS = 30;
@@ -438,10 +459,12 @@ if (currentNode) {
       : '';
   const graphCountSuffix = graphCounts ? ` ${graphCounts.graphCount}` : '';
   const nodePill = `${pinkForeground}${pillLeft}${pinkBackground}${darkForeground} ${nodeIcon} ${currentNode}${nodeCountSuffix} ${reset}`;
-  const currentGraph = String(nodeState?.graph ?? '');
-  if (currentGraph) {
+  // `graph` is the template, `name` the running instance. A standalone node has
+  // a `name` but no `graph`, so it gets no graph pill.
+  const instanceName = nodeState?.graph ? String(nodeState.name ?? '') : '';
+  if (instanceName) {
     const graphIcon = String(nodeState?.graph_icon ?? roleIcon);
-    roleSegment = `${nodePill}${pinkForeground}${darkPinkBackground}${pillRight}${reset}${darkPinkBackground}${darkForeground} ${graphIcon} ${currentGraph}${graphCountSuffix} ${reset}${darkPinkForeground}${pillRight}${reset}`;
+    roleSegment = `${nodePill}${pinkForeground}${darkPinkBackground}${pillRight}${reset}${darkPinkBackground}${darkForeground} ${graphIcon} ${instanceName}${graphCountSuffix} ${reset}${darkPinkForeground}${pillRight}${reset}`;
   } else {
     roleSegment = `${nodePill}${pinkForeground}${pillRight}${reset}`;
   }

@@ -320,6 +320,48 @@ describe('terminal width awareness', () => {
   });
 });
 
+describe('role segment', () => {
+  // The nearest ancestor of the script is this test process.
+  const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
+  const graphNode = { node: 'worker', node_icon: 'N', graph: 'dev-team', graph_icon: 'G' };
+
+  function renderWithNode(state: Record<string, unknown>): string {
+    fs.mkdirSync('/tmp/agent-graph', { recursive: true });
+    fs.writeFileSync(nodeFile, JSON.stringify(state));
+    try {
+      return stripAnsi(render(baseSession()));
+    } finally {
+      fs.rmSync(nodeFile);
+    }
+  }
+
+  test('shows the node and the instance name with their icons, not the graph template', () => {
+    const plain = renderWithNode({ ...graphNode, name: 'a3f9c1d' });
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d ${pillRight}`);
+    expect(plain).not.toContain('dev-team');
+  });
+
+  test('shows only the node for a graph node without an instance name', () => {
+    const plain = renderWithNode(graphNode);
+    expect(plain).toContain(` N worker ${pillRight}`);
+    expect(plain).not.toContain('dev-team');
+    expect(plain).not.toContain('undefined');
+  });
+
+  test('shows the new instance name on the render after a rename', () => {
+    renderWithNode({ ...graphNode, name: 'a3f9c1d' });
+    const plain = renderWithNode({ ...graphNode, name: 'renamed' });
+    expect(plain).toContain(` G renamed ${pillRight}`);
+    expect(plain).not.toContain('a3f9c1d');
+  });
+
+  test('shows only the node for a node outside a graph', () => {
+    const plain = renderWithNode({ node: 'solo', node_icon: 'N', name: 'mine' });
+    expect(plain).toContain(` N solo ${pillRight}`);
+    expect(plain).not.toContain('mine');
+  });
+});
+
 describe('role and gossip via ancestor PID (sh -c)', () => {
   const gossipDir = `/tmp/agent-gossip-${process.getuid!()}/sessions`;
   const gossipFile = `${gossipDir}/${process.pid}.json`;
