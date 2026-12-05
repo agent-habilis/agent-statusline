@@ -144,12 +144,14 @@ function contractDirectory(directory: string): string {
 }
 
 // --- agent-gossip state ---
-// The agent-gossip daemon writes a per-session state file under its
-// uid-scoped runtime base at /tmp/agent-gossip-<uid>/sessions/<pid>-<start>.json
-// (previously <pid>.json), keyed by the pid of the harness process the daemon
-// was launched from ($PPID of the skill's shell — this pi process, hence
-// process.pid here). The daemon refreshes last_updated every ~10s even when
-// membership is unchanged, so a fresh timestamp == alive. Keep the staleness
+// Every agent-gossip daemon has a record in the registry under its uid-scoped
+// runtime base, /tmp/agent-gossip-<uid>/locks/<gossip_prefix>-<nick>.lock, whose
+// first line is one JSON object naming its state file (which may be anywhere).
+// A daemon started for an agent session records that session's pid as
+// `owner_pid` in its state file ($PPID of the skill's shell — this pi process,
+// hence process.pid here), so ours are the state files with that owner. The
+// daemon refreshes last_updated every ~10s even when membership is unchanged,
+// so a fresh timestamp == alive. Keep the staleness
 // window ~3x that cadence (30s). `ready` stays false until the daemon serves IPC.
 const GOSSIP_RUNTIME_BASE = `/tmp/agent-gossip-${process.getuid?.() ?? ""}`;
 
@@ -163,32 +165,29 @@ interface GossipState {
 	last_updated?: number;
 	ready?: boolean;
 	pid?: number;
+	owner_pid?: number;
 	gossip?: string;
 }
 
 function readGossipState(): GossipState | null {
 	try {
-		const sessionsDir = `${GOSSIP_RUNTIME_BASE}/sessions`;
-		const entries = fs.readdirSync(sessionsDir);
+		const locksDir = `${GOSSIP_RUNTIME_BASE}/locks`;
+		const locks = fs.readdirSync(locksDir).filter((entry) => entry.endsWith(".lock"));
 		const pid = String(process.pid);
-		const prefix = `${pid}-`;
-		const legacyName = `${pid}.json`;
 		const now = Math.floor(Date.now() / 1000);
 
 		let best: GossipState | null = null;
 		let bestUpdated = -1;
-		for (const entry of entries) {
-			if (entry !== legacyName) {
-				if (!entry.startsWith(prefix) || !entry.endsWith(".json")) continue;
-				const startPart = entry.slice(prefix.length, -5);
-				if (!/^\d+$/.test(startPart)) continue;
-			}
+		for (const lock of locks) {
 			let s: GossipState;
 			try {
-				s = JSON.parse(fs.readFileSync(`${sessionsDir}/${entry}`, "utf8")) as GossipState;
+				const record = JSON.parse(fs.readFileSync(`${locksDir}/${lock}`, "utf8").trim().split("\n")[0] ?? "");
+				if (typeof record?.state_file !== "string") continue;
+				s = JSON.parse(fs.readFileSync(record.state_file, "utf8")) as GossipState;
 			} catch {
 				continue;
 			}
+			if (!s || String(s.owner_pid ?? "") !== pid) continue; // another session's daemon
 			if (!s.last_updated || now - s.last_updated >= 30) continue; // stale == daemon gone
 			if (s.ready === false) continue; // daemon not serving IPC yet
 			if (!s.nickname || !s.name) continue; // require both, like the reference

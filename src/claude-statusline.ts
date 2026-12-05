@@ -82,116 +82,41 @@ function readProcessField(field: string, processId: string): string {
 // environment.
 const gossipRuntimeBase = `/tmp/agent-gossip-${process.getuid?.() ?? ''}`;
 
-// Read this session's gossip state file by our PID. Two folders hold one:
-// - `sessions/`: `agent-gossip session-file --session-pid <pid>` (the /gossip:*
-//   skills) names it `<pid>-<start>.json` (previously `<pid>.json`).
-// - `mcp-sessions/`: the gossip MCP plugin names it
-//   `p<pid>_<start>-m<mcpPid>_<start>-<uuid>.json` (older form
-//   `p<pid>-<uuid>.json`). That daemon is detached (ppid 1), so the
-//   process-tree fallback can't find it; the filename is the only key.
-// Across all matches (a reused PID's stale sibling, or both a CLI and an MCP
-// gossip), prefer the freshest update. Directory reads only: no spawns.
+// Read this session's gossip state file. Every daemon has a record in the
+// registry, `<gossipRuntimeBase>/locks/<gossip_prefix>-<nick>.lock`, one JSON
+// object that names its state file, wherever its launcher put it. A daemon
+// started for an agent session records that session as its owner
+// (`owner_pid`, written by `--session-pid`), so the state files of this
+// session are the ones whose `owner_pid` is our PID. Across several (two
+// gossips, or a record of a dead daemon not swept yet), prefer the freshest
+// update. File reads only: no spawns.
 function readSessionGossipState(pid: string): any | null {
   let best: any | null = null;
   let bestUpdated = -1;
-  const consider = (path: string) => {
-    const candidate = readJsonFile(path);
-    if (!candidate) return;
-    if (candidate.owner_pid !== undefined && String(candidate.owner_pid) !== pid) return;
+  const locksDir = `${gossipRuntimeBase}/locks`;
+  let locks: string[] = [];
+  try {
+    locks = fs.readdirSync(locksDir).filter((entry) => entry.endsWith('.lock'));
+  } catch {
+    return null;
+  }
+  for (const lock of locks) {
+    let record: any;
+    try {
+      record = JSON.parse(fs.readFileSync(`${locksDir}/${lock}`, 'utf8').trim().split('\n')[0] ?? '');
+    } catch {
+      continue;
+    }
+    if (typeof record?.state_file !== 'string') continue;
+    const candidate = readJsonFile(record.state_file);
+    if (!candidate || String(candidate.owner_pid ?? '') !== pid) continue;
     const updated = Number(candidate.last_updated ?? 0);
     if (updated > bestUpdated) {
       best = candidate;
       bestUpdated = updated;
     }
-  };
-
-  const sessionsDir = `${gossipRuntimeBase}/sessions`;
-  try {
-    const prefix = `${pid}-`;
-    const legacyName = `${pid}.json`;
-    for (const entry of fs.readdirSync(sessionsDir)) {
-      if (entry !== legacyName) {
-        if (!entry.startsWith(prefix) || !entry.endsWith('.json')) continue;
-        if (!/^\d+$/.test(entry.slice(prefix.length, -5))) continue;
-      }
-      consider(`${sessionsDir}/${entry}`);
-    }
-  } catch {}
-
-  const mcpDir = `${gossipRuntimeBase}/mcp-sessions`;
-  try {
-    // The delimiter after the pid keeps `p39` from matching `p3929_…`.
-    const prefixes = [`p${pid}_`, `p${pid}-`];
-    for (const entry of fs.readdirSync(mcpDir)) {
-      if (!entry.endsWith('.json')) continue;
-      if (!prefixes.some((p) => entry.startsWith(p))) continue;
-      consider(`${mcpDir}/${entry}`);
-    }
-  } catch {}
-
-  return best;
-}
-
-// Locate the gossip state file the daemon launched without `--state-file`
-// writes by default: `<gossipRuntimeBase>/<gossip_prefix>/<nick>.state.json`.
-// The filename is keyed by session+nick, not by PID, so find THIS session's
-// file via the daemon process: the `agent-gossip` daemon is a descendant of the
-// Claude Code process and holds its socket + tracing log open beside the state
-// file in that same per-session directory (`<nick>.ipc.sock` /
-// `<nick>.tracing.log`). Find the daemon under our process tree, read an open
-// name off `lsof`, and swap the extension for `.state.json`. Best-effort:
-// returns null if anything is missing or the session is not in a gossip
-// session (and skips `lsof` entirely in that case).
-function findGossipStatePath(processId: string): string | null {
-  try {
-    const psOutput = Bun.spawnSync(['ps', '-axo', 'pid=,ppid=,command='], { stderr: 'ignore' })
-      .stdout.toString();
-    const parentOf = new Map<string, string>();
-    const daemonPids: string[] = [];
-    for (const line of psOutput.split('\n')) {
-      const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
-      if (!match) continue;
-      const [, pid, ppid, command] = match;
-      parentOf.set(pid, ppid);
-      if (/(^|\/)agent-gossip\s/.test(command)) daemonPids.push(pid);
-    }
-
-    // An `agent-gossip` daemon is ours if the Claude Code process is an
-    // ancestor within a few hops (claude → zsh → agent-gossip). Walk each
-    // candidate's parent chain up.
-    let daemonPid = '';
-    for (const candidate of daemonPids) {
-      let ancestor = candidate;
-      for (let depth = 0; depth < 4 && ancestor; depth++) {
-        ancestor = parentOf.get(ancestor) ?? '';
-        if (ancestor === processId) {
-          daemonPid = candidate;
-          break;
-        }
-      }
-      if (daemonPid) break;
-    }
-    if (!daemonPid) return null;
-
-    // The daemon holds its socket and tracing log open in the per-session
-    // directory beside the state file, sharing the `<nick>` stem. `lsof -Fn`
-    // prints each open name on an `n…` line; normalize macOS's `/private/tmp`
-    // alias to `/tmp`, then derive the state file from the directory + stem.
-    const lsofOutput = Bun.spawnSync(['lsof', '-p', daemonPid, '-Fn'], { stderr: 'ignore' })
-      .stdout.toString();
-    const stateSiblingPattern = new RegExp(
-      `^(${gossipRuntimeBase}/[^/]+)/(.+)\\.(?:ipc\\.sock|tracing\\.log)$`,
-    );
-    for (const line of lsofOutput.split('\n')) {
-      if (!line.startsWith('n')) continue;
-      const name = line.slice(1).replace(/^\/private\/tmp\//, '/tmp/');
-      const match = name.match(stateSiblingPattern);
-      if (match) return `${match[1]}/${match[2]}.state.json`;
-    }
-    return null;
-  } catch {
-    return null;
   }
+  return best;
 }
 
 // Live member count for a /room room, via the plugin's public reader contract
@@ -378,26 +303,75 @@ const fiveHourRatePercent = Math.trunc(Number(session?.rate_limits?.five_hour?.u
 const sevenDayRatePercent = Math.trunc(Number(session?.rate_limits?.seven_day?.used_percentage ?? 0));
 const currentDirectory = contractDirectory(workspaceDirectory);
 
+// ── Pills ────────────────────────────────────────────────────────────
+// A segment has a `full` form and a `collapsed` form. A two-tone pill has a
+// left half (identity, higher priority) and a darker right half (detail); its
+// collapsed form keeps the left half and closes it with its own pillRight. A
+// one-tone pill has nothing to hide, so both forms are the same. See the fit
+// step under "Render" for how the forms are chosen.
+type Segment = { full: string; collapsed: string };
+const noSegment: Segment = { full: '', collapsed: '' };
+
+function onePill(fg: string, bg: string, text: string): Segment {
+  const pill = `${fg}${pillLeft}${bg}${darkForeground} ${text} ${reset}${fg}${pillRight}${reset}`;
+  return { full: pill, collapsed: pill };
+}
+
+function twoPill(
+  fg: string,
+  bg: string,
+  darkFg: string,
+  darkBg: string,
+  leftText: string,
+  rightText: string,
+): Segment {
+  const left = `${fg}${pillLeft}${bg}${darkForeground} ${leftText} ${reset}`;
+  return {
+    full: `${left}${fg}${darkBg}${pillRight}${reset}${darkBg}${darkForeground} ${rightText} ${reset}${darkFg}${pillRight}${reset}`,
+    collapsed: `${left}${fg}${pillRight}${reset}`,
+  };
+}
+
 // ── Segment: model + context usage (always shown) ────────────────────
-const modelSegment = `${tealForeground}${pillLeft}${tealBackground}${darkForeground} ${brainIcon} ${modelName} ${reset}${tealForeground}${darkTealBackground}${pillRight}${reset}${darkTealBackground}${darkForeground} ${memoryIcon} ${contextPercent}% ${reset}${darkTealForeground}${pillRight}${reset}`;
+const modelSegment = twoPill(
+  tealForeground,
+  tealBackground,
+  darkTealForeground,
+  darkTealBackground,
+  `${brainIcon} ${modelName}`,
+  `${memoryIcon} ${contextPercent}%`,
+);
 
 // ── Segment: working directory ───────────────────────────────────────
-const directorySegment = `${blueForeground}${pillLeft}${blueBackground}${darkForeground} ${directoryIcon} ${currentDirectory} ${reset}${blueForeground}${pillRight}${reset}`;
+const directorySegment = onePill(blueForeground, blueBackground, `${directoryIcon} ${currentDirectory}`);
 
 // ── Segment: rate limits ─────────────────────────────────────────────
-const rateSegment = `${purpleForeground}${pillLeft}${purpleBackground}${darkForeground} ${gaugeIcon} 5h ${fiveHourRatePercent}% ${reset}${purpleForeground}${darkPurpleBackground}${pillRight}${reset}${darkPurpleBackground}${darkForeground} ${gaugeLowIcon} 7d ${sevenDayRatePercent}% ${reset}${darkPurpleForeground}${pillRight}${reset}`;
+// 7d is the left (kept) half and 5h the right (detail) half. A 5h window at
+// 0% carries no information, so it is never drawn.
+const sevenDayText = `${gaugeLowIcon} 7d ${sevenDayRatePercent}%`;
+const rateSegment =
+  fiveHourRatePercent === 0
+    ? onePill(purpleForeground, purpleBackground, sevenDayText)
+    : twoPill(
+        purpleForeground,
+        purpleBackground,
+        darkPurpleForeground,
+        darkPurpleBackground,
+        sevenDayText,
+        `${gaugeIcon} 5h ${fiveHourRatePercent}%`,
+      );
 
 // ── Segment: git branch (only inside a repo) ─────────────────────────
-let gitSegment = '';
+let gitSegment = noSegment;
 try {
   const repoProbe = Bun.spawnSync(['git', 'rev-parse', '--git-dir'], { stdout: 'ignore', stderr: 'ignore' });
   if (repoProbe.exitCode === 0) {
     const branchResult = Bun.spawnSync(['git', 'branch', '--show-current'], { stderr: 'ignore' });
     const branchName = branchResult.stdout.toString().trim();
-    gitSegment = `${greenForeground}${pillLeft}${greenBackground}${darkForeground} ${branchIcon} ${branchName} ${reset}${greenForeground}${pillRight}${reset}`;
+    gitSegment = onePill(greenForeground, greenBackground, `${branchIcon} ${branchName}`);
   }
 } catch {
-  gitSegment = '';
+  gitSegment = noSegment;
 }
 
 // ── Segment: gossip membership ───────────────────────────────────────
@@ -408,25 +382,15 @@ try {
 // at ~3x that cadence and is coupled to STATE_REFRESH_SECS in agent-gossip's
 // crates/agent-habilis-mesh/src/util/tuning.rs.
 //
-// Three launch styles exist:
-// - the /gossip:* skills start the daemon with `--state-file
-//   .../sessions/<pid>-<start>.json` (previously `<pid>.json`);
-// - the gossip MCP plugin starts it with `--state-file
-//   .../mcp-sessions/p<pid>_<start>-m<mcpPid>_<start>-<uuid>.json`;
-// - a daemon started without `--state-file` writes a default
-//   `.../<gossip_prefix>/<nick>.state.json`.
-// The first two are cheap to read by our own PPID (readSessionGossipState);
-// only if neither matches, fall back to locating the default file via the
-// daemon process (findGossipStatePath). `ready` is false until the daemon's event loop is
-// serving IPC; a pre-`ready` (old-binary) file omits the field, so only an
-// explicit false hides the pill.
+// The state file is found through the daemon registry, not by its name or by
+// walking the process tree: each daemon's `locks/<gossip_prefix>-<nick>.lock`
+// record names its state file (which may be anywhere), and the one that is
+// ours carries `owner_pid` == the Claude Code PID (readSessionGossipState).
+// `ready` is false until the daemon's event loop is serving IPC; a pre-`ready`
+// (old-binary) file omits the field, so only an explicit false hides the pill.
 const GOSSIP_STALENESS_SECONDS = 30;
-let gossipSegment = '';
-let gossipState = readSessionGossipState(claudeProcessId);
-if (!gossipState) {
-  const defaultPath = findGossipStatePath(claudeProcessId);
-  if (defaultPath) gossipState = readJsonFile(defaultPath);
-}
+let gossipSegment = noSegment;
+const gossipState = readSessionGossipState(claudeProcessId);
 if (gossipState) {
   const gossipNickname = String(gossipState.nickname ?? '');
   const gossipName = String(gossipState.name ?? '');
@@ -438,13 +402,20 @@ if (gossipState) {
   const gossipIsAlive =
     gossipLastUpdated > 0 && nowSeconds - gossipLastUpdated < GOSSIP_STALENESS_SECONDS;
   if (gossipNickname && gossipName && gossipIsAlive && gossipState.ready !== false) {
-    gossipSegment = `${yellowForeground}${pillLeft}${yellowBackground}${darkForeground} ${robotIcon} <${gossipNickname}> ${reset}${yellowForeground}${darkYellowBackground}${pillRight}${reset}${darkYellowBackground}${darkForeground} ${chatIcon} #${gossipName} ${gossipPeerCount} ${reset}${darkYellowForeground}${pillRight}${reset}`;
+    gossipSegment = twoPill(
+      yellowForeground,
+      yellowBackground,
+      darkYellowForeground,
+      darkYellowBackground,
+      `${robotIcon} <${gossipNickname}>`,
+      `${chatIcon} #${gossipName} ${gossipPeerCount}`,
+    );
   }
 }
 
 // ── Segment: role ────────────────────────────────────────────────────
 // Written by `agent-graph node up <graph>/<node> --pid $PPID`.
-let roleSegment = '';
+let roleSegment = noSegment;
 const nodeState = readJsonFile(`/tmp/agent-graph/${claudeProcessId}.json`);
 const currentNode = String(nodeState?.node ?? '');
 if (currentNode) {
@@ -458,15 +429,22 @@ if (currentNode) {
       ? ` ${graphCounts.nodePosition}/${graphCounts.nodeCount}`
       : '';
   const graphCountSuffix = graphCounts ? ` ${graphCounts.graphCount}` : '';
-  const nodePill = `${pinkForeground}${pillLeft}${pinkBackground}${darkForeground} ${nodeIcon} ${currentNode}${nodeCountSuffix} ${reset}`;
+  const nodeText = `${nodeIcon} ${currentNode}${nodeCountSuffix}`;
   // `graph` is the template, `name` the running instance. A standalone node has
   // a `name` but no `graph`, so it gets no graph pill.
   const instanceName = nodeState?.graph ? String(nodeState.name ?? '') : '';
   if (instanceName) {
     const graphIcon = String(nodeState?.graph_icon ?? roleIcon);
-    roleSegment = `${nodePill}${pinkForeground}${darkPinkBackground}${pillRight}${reset}${darkPinkBackground}${darkForeground} ${graphIcon} ${instanceName}${graphCountSuffix} ${reset}${darkPinkForeground}${pillRight}${reset}`;
+    roleSegment = twoPill(
+      pinkForeground,
+      pinkBackground,
+      darkPinkForeground,
+      darkPinkBackground,
+      nodeText,
+      `${graphIcon} ${instanceName}${graphCountSuffix}`,
+    );
   } else {
-    roleSegment = `${nodePill}${pinkForeground}${pillRight}${reset}`;
+    roleSegment = onePill(pinkForeground, pinkBackground, nodeText);
   }
 }
 
@@ -502,7 +480,7 @@ try {
   roomState = null;
 }
 
-let roomSegment = '';
+let roomSegment = noSegment;
 if (roomState) {
   const roomVersion = String(roomState?.v ?? '');
   const roomName = String(roomState?.room ?? '');
@@ -510,7 +488,14 @@ if (roomState) {
   const roomRoot = String(roomState?.room_root ?? '');
   if (/^1\./.test(roomVersion) && roomName && roomNickname && roomRoot) {
     const memberCount = readRoomMemberCount(roomName, roomRoot);
-    roomSegment = `${cyanForeground}${pillLeft}${cyanBackground}${darkForeground} ${accountIcon} ${roomNickname} ${reset}${cyanForeground}${darkCyanBackground}${pillRight}${reset}${darkCyanBackground}${darkForeground} ${peopleIcon} ${memberCount} ${roomName} ${reset}${darkCyanForeground}${pillRight}${reset}`;
+    roomSegment = twoPill(
+      cyanForeground,
+      cyanBackground,
+      darkCyanForeground,
+      darkCyanBackground,
+      `${accountIcon} ${roomNickname}`,
+      `${peopleIcon} ${memberCount} ${roomName}`,
+    );
   }
 }
 
@@ -565,10 +550,16 @@ if (!columns || !(availableColumns > 0)) {
 availableColumns = Math.max(availableColumns - GUTTER_COLUMNS, MINIMUM_COLUMNS);
 
 // ── Render: fit segments to the available width ──────────────────────
-// The model segment is always shown first; the rest are appended greedily
-// and dropped once the next one would overflow. Widths count Unicode
-// codepoints after stripping ANSI, since Nerd Font / Powerline glyphs render
-// single-width in modern terminals.
+// Segments are in priority order, highest first. When the line doesn't fit,
+// right halves are hidden before whole segments are dropped:
+//   1. Choose which segments are shown: the longest prefix that fits with
+//      every segment collapsed (the first segment is always shown). Whole
+//      segments drop only if even the fully collapsed line overflows.
+//   2. Re-expand right halves in priority order while they fit, stopping at
+//      the first that doesn't, so the lowest-priority segment always loses
+//      its right half first and space freed by a dropped segment is reused.
+// Widths count Unicode codepoints after stripping ANSI, since Nerd Font /
+// Powerline glyphs render single-width in modern terminals.
 const segments = [
   { name: 'model', value: modelSegment },
   { name: 'dir', value: directorySegment },
@@ -584,33 +575,45 @@ function promoteSegment(name: string): void {
   const index = segments.findIndex((s) => s.name === name);
   segments.unshift(segments.splice(index, 1)[0]);
 }
-if (gossipSegment) promoteSegment('gossip');
-if (roleSegment) promoteSegment('role');
-const segmentNames = segments.map((s) => s.name);
-const segmentValues = segments.map((s) => s.value);
-const segmentWidths = segmentValues.map(printableWidth);
-const segmentStripped = segmentValues.map(stripAnsi);
-
-let renderedLine = segmentValues[0];
-let usedWidth = segmentWidths[0];
-const includedSegments = [segmentNames[0]];
-const droppedSegments: string[] = [];
+if (gossipSegment.full) promoteSegment('gossip');
+if (roleSegment.full) promoteSegment('role');
+// Skip segments that have nothing to show; the first segment is always kept.
+const present = segments.filter((s, index) => index === 0 || s.value.full);
+const segmentNames = present.map((s) => s.name);
+const fullWidths = present.map((s) => printableWidth(s.value.full));
+const collapsedWidths = present.map((s) => printableWidth(s.value.collapsed));
 const SEPARATOR_WIDTH = 1;
-for (let index = 1; index < segmentValues.length; index++) {
-  const segment = segmentValues[index];
-  if (!segment) continue;
-  const segmentWidth = segmentWidths[index];
-  if (usedWidth + SEPARATOR_WIDTH + segmentWidth <= availableColumns) {
-    renderedLine = `${renderedLine} ${segment}`;
-    usedWidth += SEPARATOR_WIDTH + segmentWidth;
-    includedSegments.push(segmentNames[index]);
-  } else {
-    droppedSegments.push(segmentNames[index]);
-    break;
-  }
+
+// Step 1: which segments are shown, measured fully collapsed.
+let usedWidth = collapsedWidths[0];
+let shownCount = 1;
+while (
+  shownCount < present.length &&
+  usedWidth + SEPARATOR_WIDTH + collapsedWidths[shownCount] <= availableColumns
+) {
+  usedWidth += SEPARATOR_WIDTH + collapsedWidths[shownCount];
+  shownCount++;
 }
 
-console.log(renderedLine);
+// Step 2: give right halves back in priority order while they fit.
+let expandedCount = 0;
+while (expandedCount < shownCount) {
+  const extra = fullWidths[expandedCount] - collapsedWidths[expandedCount];
+  if (usedWidth + extra > availableColumns) break;
+  usedWidth += extra;
+  expandedCount++;
+}
+
+const renderedParts = present
+  .slice(0, shownCount)
+  .map((s, index) => (index < expandedCount ? s.value.full : s.value.collapsed));
+const includedSegments = segmentNames.slice(0, shownCount);
+const collapsedSegments = segmentNames
+  .slice(expandedCount, shownCount)
+  .filter((_, offset) => fullWidths[expandedCount + offset] !== collapsedWidths[expandedCount + offset]);
+const droppedSegments = segmentNames.slice(shownCount);
+
+console.log(renderedParts.join(' '));
 
 // ── Diagnostic logging (gated behind STATUSLINE_DEBUG) ───────────────
 // One JSON record per render, for investigating width / column mismatches.
@@ -623,11 +626,13 @@ if (process.env.STATUSLINE_DEBUG) {
     cols_tty: columnsTty === '' ? null : columnsTty,
     total: usedWidth,
     included: includedSegments,
+    collapsed: collapsedSegments,
     dropped: droppedSegments,
-    segs: segmentNames.map((name, index) => ({
-      name,
-      width: segmentWidths[index],
-      rendered: segmentStripped[index],
+    segs: present.map((s, index) => ({
+      name: s.name,
+      width: fullWidths[index],
+      collapsed_width: collapsedWidths[index],
+      rendered: stripAnsi(s.value.full),
     })),
   };
   try {

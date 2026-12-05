@@ -85,115 +85,85 @@ function isStatuslineLauncher(command: string): boolean {
   );
 }
 
-// `agent-gossip session-file --session-pid <pid>` names the per-session state
-// file `<pid>-<start>.json` (previously `<pid>.json`). Match both forms and, if
-// a reused PID ever left a stale sibling behind, prefer the freshest update.
-function readSessionGossipState(pid: string): any | null {
-  const sessionsDir = `${gossipRuntimeBase}/sessions`;
-  let entries: string[];
+// Read every registered daemon's state file through the daemon registry: each daemon
+// has a record, `<gossipRuntimeBase>/locks/<gossip_prefix>-<nick>.lock`, whose
+// first line is one JSON object naming its state file, wherever its launcher
+// put it. Only state files that record an owner (`owner_pid`, the agent session
+// the daemon was started for) are returned. File reads only: no spawns.
+function readOwnedGossipStates(): any[] {
+  const locksDir = `${gossipRuntimeBase}/locks`;
+  let locks: string[];
   try {
-    entries = fs.readdirSync(sessionsDir);
+    locks = fs.readdirSync(locksDir).filter((entry) => entry.endsWith('.lock'));
   } catch {
-    return null;
+    return [];
   }
-  const prefix = `${pid}-`;
-  const legacyName = `${pid}.json`;
+  const states: any[] = [];
+  for (const lock of locks) {
+    let record: any;
+    try {
+      record = JSON.parse(fs.readFileSync(`${locksDir}/${lock}`, 'utf8').trim().split('\n')[0] ?? '');
+    } catch {
+      continue;
+    }
+    if (typeof record?.state_file !== 'string') continue;
+    const state = readJsonFile(record.state_file);
+    if (state && state.owner_pid !== undefined && state.owner_pid !== null) states.push(state);
+  }
+  return states;
+}
+
+// Of the states owned by one of `ownerPids`, the freshest (two gossips, or a
+// record of a dead daemon not swept yet, can both match).
+function freshestOwnedBy(states: any[], ownerPids: Set<string>): any | null {
   let best: any | null = null;
   let bestUpdated = -1;
-  for (const entry of entries) {
-    if (entry !== legacyName) {
-      if (!entry.startsWith(prefix) || !entry.endsWith('.json')) continue;
-      const startPart = entry.slice(prefix.length, -5);
-      if (!/^\d+$/.test(startPart)) continue;
-    }
-    const candidate = readJsonFile(`${sessionsDir}/${entry}`);
-    if (!candidate) continue;
-    const updated = Number(candidate.last_updated ?? 0);
+  for (const state of states) {
+    if (!ownerPids.has(String(state.owner_pid))) continue;
+    const updated = Number(state.last_updated ?? 0);
     if (updated > bestUpdated) {
-      best = candidate;
+      best = state;
       bestUpdated = updated;
     }
   }
   return best;
 }
 
-// Locate this session's gossip state, mirroring claude-statusline.ts without
-// assuming process.ppid is always cursor-agent: cursor-agent may spawn this
-// script directly or through `sh -c`. Walk past launcher wrappers and stop at
-// the owning cursor-agent process so sibling terminal tabs never match each
-// other's daemons through a shared terminal/multiplexer ancestor.
-//
-// Two launch styles exist: a daemon started with `--state-file
-// .../sessions/<pid>-<start>.json` (or legacy `<pid>.json`) writes that
-// per-session path — try process.ppid first without spawning `ps`, then check
-// any launcher-unwrapped harness PID. One started without `--state-file` writes
-// a default `<gossip_prefix>/<nick>.state.json`, located via `lsof` on the
-// descendant daemon.
+// Locate this session's gossip state: the registry state file whose
+// `owner_pid` is our cursor-agent process. Don't assume process.ppid is always
+// cursor-agent: it may spawn this script directly or through `sh -c`. Try
+// process.ppid first without spawning `ps`; only if no state matches, walk past
+// launcher wrappers and stop at the owning cursor-agent process, so sibling
+// terminal tabs never match each other's daemons through a shared
+// terminal/multiplexer ancestor.
 function findGossipState(): any | null {
   try {
-    const directState = readSessionGossipState(String(process.ppid));
+    const states = readOwnedGossipStates();
+    if (states.length === 0) return null;
+    const directState = freshestOwnedBy(states, new Set([String(process.ppid)]));
     if (directState) return directState;
 
     const psOutput = Bun.spawnSync(['ps', '-axo', 'pid=,ppid=,command='], { stderr: 'ignore' })
       .stdout.toString();
     const parentOf = new Map<string, string>();
     const commandOf = new Map<string, string>();
-    const daemonPids: string[] = [];
     for (const line of psOutput.split('\n')) {
       const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
       if (!match) continue;
       const [, pid, ppid, command] = match;
       parentOf.set(pid, ppid);
       commandOf.set(pid, command);
-      if (/(^|\/)agent-gossip\s/.test(command)) daemonPids.push(pid);
     }
 
-    const harnessPids: string[] = [];
     const harnessPidSet = new Set<string>();
     let current = String(process.ppid);
     for (let depth = 0; depth < 4 && current && Number(current) > 1; depth++) {
       if (harnessPidSet.has(current)) break;
-      harnessPids.push(current);
       harnessPidSet.add(current);
       if (!isStatuslineLauncher(commandOf.get(current) ?? '')) break;
       current = parentOf.get(current) ?? '';
     }
-
-    for (const pid of harnessPids) {
-      if (pid === String(process.ppid)) continue;
-      const state = readSessionGossipState(pid);
-      if (state) return state;
-    }
-
-    let daemonPid = '';
-    for (const candidate of daemonPids) {
-      let daemonAncestor = candidate;
-      for (let depth = 0; depth < 4 && daemonAncestor; depth++) {
-        daemonAncestor = parentOf.get(daemonAncestor) ?? '';
-        if (harnessPidSet.has(daemonAncestor)) {
-          daemonPid = candidate;
-          break;
-        }
-      }
-      if (daemonPid) break;
-    }
-    if (!daemonPid) return null;
-
-    // `lsof -Fn` prints each open name on an `n…` line; normalize macOS's
-    // `/private/tmp` alias to `/tmp`, then derive the state file from the
-    // directory + `<nick>` stem.
-    const lsofOutput = Bun.spawnSync(['lsof', '-p', daemonPid, '-Fn'], { stderr: 'ignore' })
-      .stdout.toString();
-    const stateSiblingPattern = new RegExp(
-      `^(${gossipRuntimeBase}/[^/]+)/(.+)\\.(?:ipc\\.sock|tracing\\.log)$`,
-    );
-    for (const line of lsofOutput.split('\n')) {
-      if (!line.startsWith('n')) continue;
-      const name = line.slice(1).replace(/^\/private\/tmp\//, '/tmp/');
-      const match = name.match(stateSiblingPattern);
-      if (match) return readJsonFile(`${match[1]}/${match[2]}.state.json`);
-    }
-    return null;
+    return freshestOwnedBy(states, harnessPidSet);
   } catch {
     return null;
   }

@@ -56,6 +56,40 @@ function renderViaShell(session: unknown, env: Record<string, string> = {}): str
 const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, '');
 const printableWidth = (text: string) => Array.from(stripAnsi(text).trimEnd()).length;
 
+// The gossip state file is found through the agent-gossip daemon registry:
+// `/tmp/agent-gossip-<uid>/locks/*.lock`, whose first line is a JSON record
+// naming the daemon's state file. These tests write into the live registry, so
+// each record gets a unique name and is removed with its state file afterwards.
+const gossipLocksDir = `/tmp/agent-gossip-${process.getuid!()}/locks`;
+// The harness PID is this test process: the script runs under it, directly or
+// through a `sh -c` launcher.
+const ownedState = (extra: Record<string, unknown> = {}) => ({
+  ready: true,
+  owner_pid: process.pid,
+  last_updated: Math.floor(Date.now() / 1000),
+  ...extra,
+});
+function withGossipStates<T>(states: Record<string, unknown>[], run: () => T): T {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-test-state-'));
+  const tag = `statusline-test-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const lockFiles: string[] = [];
+  try {
+    fs.mkdirSync(gossipLocksDir, { recursive: true });
+    states.forEach((state, index) => {
+      const stateFile = `${stateDir}/state-${index}.json`;
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+      const lockFile = `${gossipLocksDir}/${tag}-${index}.lock`;
+      lockFiles.push(lockFile);
+      const record = { pid: 1, start: 1, mesh: 'test-mesh', nickname: `test-${index}`, state_file: stateFile };
+      fs.writeFileSync(lockFile, `${JSON.stringify(record)}\n`);
+    });
+    return run();
+  } finally {
+    for (const lockFile of lockFiles) fs.rmSync(lockFile, { force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+}
+
 const baseSession = (overrides: Record<string, unknown> = {}) => ({
   model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon (High)', effort: 'high' },
   context_window: {
@@ -363,46 +397,34 @@ describe('role segment', () => {
 });
 
 describe('role and gossip via ancestor PID (sh -c)', () => {
-  const gossipDir = `/tmp/agent-gossip-${process.getuid!()}/sessions`;
-  const gossipFile = `${gossipDir}/${process.pid}.json`;
   const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
   const cacheFile = `/tmp/statusline-cache/graph-${process.pid}.json`;
 
   test('discovers role and gossip through sh -c and orders role -> gossip -> mode -> model -> effort -> dir -> rate -> git -> subagents -> tasks', () => {
-    fs.mkdirSync(gossipDir, { recursive: true });
     fs.mkdirSync('/tmp/agent-graph', { recursive: true });
-    fs.writeFileSync(
-      gossipFile,
-      JSON.stringify({
-        nickname: 'nick',
-        name: 'room',
-        peer_count: 2,
-        ready: true,
-        last_updated: Math.floor(Date.now() / 1000),
-      }),
-    );
     fs.writeFileSync(
       nodeFile,
       JSON.stringify({ node: 'worker', node_icon: 'R', graph: 'squad', graph_icon: 'G' }),
     );
     let plain: string;
     try {
-      plain = stripAnsi(
-        renderViaShell(
-          baseSession({
-            cycle_mode: 'plan',
-            quota: {
-              'gemini-5h': { remaining_fraction: 0.9 },
-              'gemini-weekly': { remaining_fraction: 0.95 },
-            },
-            subagents: [{ id: 's1' }],
-            task_count: 1,
-            terminal_width: 320,
-          }),
+      plain = withGossipStates([ownedState({ nickname: 'nick', name: 'room', peer_count: 2 })], () =>
+        stripAnsi(
+          renderViaShell(
+            baseSession({
+              cycle_mode: 'plan',
+              quota: {
+                'gemini-5h': { remaining_fraction: 0.9 },
+                'gemini-weekly': { remaining_fraction: 0.95 },
+              },
+              subagents: [{ id: 's1' }],
+              task_count: 1,
+              terminal_width: 320,
+            }),
+          ),
         ),
       );
     } finally {
-      fs.rmSync(gossipFile, { force: true });
       fs.rmSync(nodeFile, { force: true });
       fs.rmSync(cacheFile, { force: true });
     }
@@ -425,62 +447,29 @@ describe('role and gossip via ancestor PID (sh -c)', () => {
     }
   });
 
-  test('discovers <pid>-<start>.json session files via sh -c and ignores stale siblings', () => {
-    const staleFile = `${gossipDir}/${process.pid}-111111.json`;
-    const liveFile = `${gossipDir}/${process.pid}-222222.json`;
+  test('finds the registry state file owned by the harness via sh -c and prefers the freshest', () => {
     const now = Math.floor(Date.now() / 1000);
-    fs.mkdirSync(gossipDir, { recursive: true });
-    fs.writeFileSync(
-      staleFile,
-      JSON.stringify({
-        nickname: 'stale-nick',
-        name: 'stale-room',
-        peer_count: 1,
-        ready: true,
-        last_updated: now - 90,
-      }),
+    const plain = withGossipStates(
+      [
+        ownedState({ nickname: 'stale-nick', name: 'stale-room', peer_count: 1, last_updated: now - 90 }),
+        ownedState({ nickname: 'pane-shade', name: 'exempt-spruce', peer_count: 2, last_updated: now }),
+        ownedState({ nickname: 'foreign-nick', name: 'foreign-room', owner_pid: 1, last_updated: now + 5 }),
+      ],
+      () => stripAnsi(renderViaShell(baseSession({ terminal_width: 320 }))),
     );
-    fs.writeFileSync(
-      liveFile,
-      JSON.stringify({
-        nickname: 'pane-shade',
-        name: 'exempt-spruce',
-        peer_count: 2,
-        ready: true,
-        last_updated: now,
-      }),
-    );
-    let plain: string;
-    try {
-      plain = stripAnsi(renderViaShell(baseSession({ terminal_width: 320 })));
-    } finally {
-      fs.rmSync(staleFile, { force: true });
-      fs.rmSync(liveFile, { force: true });
-    }
     expect(plain).toContain(' <pane-shade> ');
     expect(plain).toContain(' #exempt-spruce 2 ');
     expect(plain).not.toContain('stale-nick');
+    expect(plain).not.toContain('foreign-nick');
   });
 
   test('does not leak gossip state from a parent or sibling process above the harness', () => {
-    // Simulate a sibling/parent session: write a session file for this test
-    // runner PID, then spawn an intermediate non-launcher harness process (`node
-    // -e`) that invokes agy-statusline.ts via `sh -c`. Because `node -e` is the
-    // owning harness, `agy-statusline.ts` must stop at `node -e` and not climb
-    // up into this test runner's session file.
-    const outerFile = `${gossipDir}/${process.pid}-999999.json`;
-    fs.mkdirSync(gossipDir, { recursive: true });
-    fs.writeFileSync(
-      outerFile,
-      JSON.stringify({
-        nickname: 'other-tab',
-        name: 'other-room',
-        peer_count: 4,
-        ready: true,
-        last_updated: Math.floor(Date.now() / 1000),
-      }),
-    );
-    try {
+    // Simulate a sibling/parent session: register a state file owned by this
+    // test runner PID, then spawn an intermediate non-launcher harness process
+    // (`bun -e`) that invokes agy-statusline.ts via `sh -c`. Because `bun -e` is
+    // the owning harness, `agy-statusline.ts` must stop at `bun -e` and not
+    // match the state file owned by this test runner.
+    withGossipStates([ownedState({ nickname: 'other-tab', name: 'other-room', peer_count: 4 })], () => {
       const childHarness = Bun.spawnSync(
         [
           'bun',
@@ -498,9 +487,7 @@ describe('role and gossip via ancestor PID (sh -c)', () => {
       const plain = stripAnsi(childHarness.stdout.toString());
       expect(plain).not.toContain('other-tab');
       expect(plain).not.toContain('#other-room');
-    } finally {
-      fs.rmSync(outerFile, { force: true });
-    }
+    });
   });
 });
 

@@ -3,8 +3,9 @@
 // The env must be controlled explicitly because the model-name resolution reads
 // ANTHROPIC_DEFAULT_* — inheriting the developer's own Bedrock config would make
 // these results depend on whose machine they run on.
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 
 const SCRIPT = new URL('../src/claude-statusline.ts', import.meta.url).pathname;
 
@@ -39,6 +40,42 @@ function render(session: unknown, env: Record<string, string> = {}): string {
 }
 
 const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, '');
+
+// The gossip state file is found through the agent-gossip daemon registry:
+// `/tmp/agent-gossip-<uid>/locks/*.lock`, whose first line is a JSON record
+// naming the daemon's state file. These tests write into the live registry, so
+// each record gets a unique name and is removed with its state file afterwards.
+const gossipLocksDir = `/tmp/agent-gossip-${process.getuid!()}/locks`;
+type GossipDaemon = { state?: Record<string, unknown> | string; record?: string };
+// The script's parent is this test process, so its "Claude Code PID" is ours.
+const ownedState = (extra: Record<string, unknown> = {}) => ({
+  ready: true,
+  owner_pid: process.pid,
+  last_updated: Math.floor(Date.now() / 1000),
+  ...extra,
+});
+function withGossipDaemons<T>(daemons: GossipDaemon[], run: () => T): T {
+  const stateDir = fs.mkdtempSync(`${os.tmpdir()}/statusline-test-state-`);
+  const tag = `statusline-test-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const lockFiles: string[] = [];
+  try {
+    fs.mkdirSync(gossipLocksDir, { recursive: true });
+    daemons.forEach((daemon, index) => {
+      const stateFile = `${stateDir}/state-${index}.json`;
+      if (daemon.state !== undefined) {
+        fs.writeFileSync(stateFile, typeof daemon.state === 'string' ? daemon.state : JSON.stringify(daemon.state));
+      }
+      const lockFile = `${gossipLocksDir}/${tag}-${index}.lock`;
+      lockFiles.push(lockFile);
+      const record = { pid: 1, start: 1, mesh: 'test-mesh', nickname: `test-${index}`, state_file: stateFile };
+      fs.writeFileSync(lockFile, daemon.record ?? `${JSON.stringify(record)}\n`);
+    });
+    return run();
+  } finally {
+    for (const lockFile of lockFiles) fs.rmSync(lockFile, { force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+}
 
 // The model name is whatever sits between the brain icon and the pill that
 // closes the model half of the segment.
@@ -186,8 +223,6 @@ describe('role segment', () => {
 
 describe('role segment counts', () => {
   // Keyed by the parent pid of the script, which is this test process.
-  const gossipDir = `/tmp/agent-gossip-${process.getuid!()}/sessions`;
-  const gossipFile = `${gossipDir}/${process.pid}.json`;
   const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
   const cacheFile = `/tmp/statusline-cache/graph-${process.pid}.json`;
   const session = sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' });
@@ -209,18 +244,15 @@ describe('role segment counts', () => {
     // Like the real binary, reject a gossip that is not the id (the name is not valid).
     const body = meta === null ? 'exit 1' : `[ "$4" = "${gossipId}" ] || exit 1\ncat ${metaFile}`;
     fs.writeFileSync(`${binDir}/agent-gossip`, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-    fs.mkdirSync(gossipDir, { recursive: true });
     fs.mkdirSync('/tmp/agent-graph', { recursive: true });
-    fs.writeFileSync(
-      gossipFile,
-      JSON.stringify({ gossip: gossipId, nickname: 'me', name: 'fin-lion', peer_count: 3, ready: true, last_updated: Math.floor(Date.now() / 1000) }),
-    );
     fs.writeFileSync(nodeFile, JSON.stringify({ node: 'worker', node_icon: 'N', graph: 'squad', graph_icon: 'G', name: 'a3f9c1d' }));
     try {
-      return stripAnsi(render(session, { PATH: `${binDir}:${process.env.PATH}`, STATUSLINE_DEBUG_COLS: '400' }));
+      return withGossipDaemons(
+        [{ state: ownedState({ gossip: gossipId, nickname: 'me', name: 'fin-lion', peer_count: 3 }) }],
+        () => stripAnsi(render(session, { PATH: `${binDir}:${process.env.PATH}`, STATUSLINE_DEBUG_COLS: '400' })),
+      );
     } finally {
       fs.rmSync(binDir, { recursive: true });
-      fs.rmSync(gossipFile);
       fs.rmSync(nodeFile);
       fs.rmSync(cacheFile, { force: true });
     }
@@ -296,145 +328,85 @@ describe('role segment counts', () => {
 });
 
 describe('gossip segment', () => {
-  const sessionsDir = `/tmp/agent-gossip-${process.getuid!()}/sessions`;
-  const gossipFile = `${sessionsDir}/${process.pid}.json`;
+  const renderGossip = (daemons: GossipDaemon[]): string =>
+    withGossipDaemons(daemons, () =>
+      stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' })),
+    );
 
   test('shows the nickname in angle brackets and the room with a #', () => {
-    fs.mkdirSync(sessionsDir, { recursive: true });
-    fs.writeFileSync(
-      gossipFile,
-      JSON.stringify({ nickname: 'nick', name: 'room', peer_count: 2, ready: true, last_updated: Math.floor(Date.now() / 1000) }),
-    );
-    let plain: string;
-    try {
-      plain = stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' }));
-    } finally {
-      fs.rmSync(gossipFile);
-    }
+    const plain = renderGossip([{ state: ownedState({ nickname: 'nick', name: 'room', peer_count: 2 }) }]);
     expect(plain).toContain(' <nick> ');
     expect(plain).toContain(' #room 2 ');
   });
 
-  test('reads <pid>-<start>.json session files and prefers the freshest over a stale sibling', () => {
-    const staleFile = `${sessionsDir}/${process.pid}-1000.json`;
-    const liveFile = `${sessionsDir}/${process.pid}-2000.json`;
-    const stderrFile = `${sessionsDir}/${process.pid}-2000.stderr`;
-    const lookalikeFile = `${sessionsDir}/${process.pid}0-9999.json`;
-    const now = Math.floor(Date.now() / 1000);
-    fs.mkdirSync(sessionsDir, { recursive: true });
-    fs.writeFileSync(
-      staleFile,
-      JSON.stringify({ nickname: 'old-nick', name: 'old-room', peer_count: 1, ready: true, last_updated: now - 120 }),
-    );
-    fs.writeFileSync(
-      liveFile,
-      JSON.stringify({ nickname: 'live-nick', name: 'live-room', peer_count: 3, ready: true, last_updated: now }),
-    );
-    fs.writeFileSync(stderrFile, 'not json');
-    fs.writeFileSync(
-      lookalikeFile,
-      JSON.stringify({ nickname: 'other-nick', name: 'other-room', peer_count: 9, ready: true, last_updated: now + 10 }),
-    );
-    let plain: string;
-    try {
-      plain = stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' }));
-    } finally {
-      fs.rmSync(staleFile, { force: true });
-      fs.rmSync(liveFile, { force: true });
-      fs.rmSync(stderrFile, { force: true });
-      fs.rmSync(lookalikeFile, { force: true });
-    }
-    expect(plain).toContain(' <live-nick> ');
-    expect(plain).toContain(' #live-room 3 ');
-    expect(plain).not.toContain('old-nick');
-    expect(plain).not.toContain('other-nick');
-  });
-
-  describe('MCP plugin session files', () => {
-    const mcpDir = `/tmp/agent-gossip-${process.getuid!()}/mcp-sessions`;
-    const uuid = '81247078-2d8a-402b-aec5-26dfddbe709b';
-    const pid = process.pid;
-    const state = (nickname: string, name: string, extra: Record<string, unknown> = {}) =>
-      JSON.stringify({
-        nickname,
-        name,
-        peer_count: 2,
-        ready: true,
-        owner_pid: pid,
-        last_updated: Math.floor(Date.now() / 1000),
-        ...extra,
-      });
-    const renderWith = (files: Record<string, string>): string => {
-      fs.mkdirSync(mcpDir, { recursive: true });
-      fs.mkdirSync(sessionsDir, { recursive: true });
-      for (const [path, body] of Object.entries(files)) fs.writeFileSync(path, body);
-      try {
-        return stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' }));
-      } finally {
-        for (const path of Object.keys(files)) fs.rmSync(path, { force: true });
-      }
-    };
-
-    test('reads p<pid>_<start>-m<mcpPid>_<start>-<uuid>.json', () => {
-      const plain = renderWith({
-        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.json`]: state('link-crypt', 'knowledge-sync'),
-      });
+  describe('daemon registry lookup', () => {
+    test('reads the state file a record names', () => {
+      const plain = renderGossip([
+        { state: ownedState({ nickname: 'link-crypt', name: 'knowledge-sync', peer_count: 2 }) },
+      ]);
       expect(plain).toContain(' <link-crypt> ');
       expect(plain).toContain(' #knowledge-sync 2 ');
     });
 
-    test('reads the older p<pid>-<uuid>.json form', () => {
-      const plain = renderWith({ [`${mcpDir}/p${pid}-${uuid}.json`]: state('old-form', 'room') });
-      expect(plain).toContain(' <old-form> ');
+    test('ignores lines after the first JSON object of a record', () => {
+      let plain = '';
+      const stateDir = fs.mkdtempSync(`${os.tmpdir()}/statusline-test-state-`);
+      const stateFile = `${stateDir}/state.json`;
+      try {
+        fs.writeFileSync(stateFile, JSON.stringify(ownedState({ nickname: 'first-line', name: 'room', peer_count: 1 })));
+        plain = renderGossip([
+          { record: `${JSON.stringify({ pid: 1, start: 1, mesh: 'm', nickname: 'n', state_file: stateFile })}\ntrailing junk\n` },
+        ]);
+      } finally {
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+      expect(plain).toContain(' <first-line> ');
     });
 
-    test('ignores non-json siblings, lookalike pids and a foreign owner_pid', () => {
-      const plain = renderWith({
-        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.key`]: state('key-nick', 'room'),
-        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.run`]: 'not json',
-        [`${mcpDir}/p${pid}0_1000-m1_2000-${uuid}.json`]: state('lookalike-nick', 'room'),
-        [`${mcpDir}/p${pid}_3000-m1_4000-${uuid}.json`]: state('foreign-nick', 'room', { owner_pid: 1 }),
-      });
-      expect(plain).not.toContain('key-nick');
-      expect(plain).not.toContain('lookalike-nick');
+    test('ignores a record whose state file has another owner_pid or none', () => {
+      const plain = renderGossip([
+        { state: ownedState({ nickname: 'foreign-nick', name: 'room', owner_pid: 1 }) },
+        { state: { nickname: 'ownerless-nick', name: 'room', ready: true, last_updated: Math.floor(Date.now() / 1000) } },
+      ]);
       expect(plain).not.toContain('foreign-nick');
+      expect(plain).not.toContain('ownerless-nick');
     });
 
-    test('prefers the freshest file across sessions/ and mcp-sessions/', () => {
-      const now = Math.floor(Date.now() / 1000);
-      const mcpFresh = renderWith({
-        [`${sessionsDir}/${pid}-1000.json`]: state('cli-nick', 'cli-room', { last_updated: now - 60 }),
-        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.json`]: state('mcp-nick', 'mcp-room', { last_updated: now }),
-      });
-      expect(mcpFresh).toContain(' <mcp-nick> ');
-      expect(mcpFresh).not.toContain('cli-nick');
+    test('ignores a malformed record, one without a state file, and an unreadable state file', () => {
+      const plain = renderGossip([
+        { record: 'not json\n' },
+        { record: `${JSON.stringify({ pid: 1, start: 1, mesh: 'm', nickname: 'n' })}\n` },
+        { state: 'not json either' },
+        { state: ownedState({ nickname: 'good-nick', name: 'room', peer_count: 4 }) },
+      ]);
+      expect(plain).toContain(' <good-nick> ');
+      expect(plain).toContain(' #room 4 ');
+    });
 
-      const cliFresh = renderWith({
-        [`${sessionsDir}/${pid}-1000.json`]: state('cli-nick', 'cli-room', { last_updated: now }),
-        [`${mcpDir}/p${pid}_1000-m1_2000-${uuid}.json`]: state('mcp-nick', 'mcp-room', { last_updated: now - 60 }),
-      });
-      expect(cliFresh).toContain(' <cli-nick> ');
-      expect(cliFresh).not.toContain('mcp-nick');
+    test('prefers the freshest of two owned state files', () => {
+      const now = Math.floor(Date.now() / 1000);
+      const stale = { state: ownedState({ nickname: 'old-nick', name: 'old-room', last_updated: now - 60 }) };
+      const fresh = { state: ownedState({ nickname: 'new-nick', name: 'new-room', last_updated: now }) };
+      for (const daemons of [[stale, fresh], [fresh, stale]]) {
+        const plain = renderGossip(daemons);
+        expect(plain).toContain(' <new-nick> ');
+        expect(plain).not.toContain('old-nick');
+      }
     });
   });
 });
 
 describe('segment order', () => {
   test('puts the node pill first, then the gossip pill, then the model', () => {
-    const gossipFile = `/tmp/agent-gossip-${process.getuid!()}/sessions/${process.pid}.json`;
     const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
-    fs.mkdirSync(`/tmp/agent-gossip-${process.getuid!()}/sessions`, { recursive: true });
     fs.mkdirSync('/tmp/agent-graph', { recursive: true });
-    fs.writeFileSync(
-      gossipFile,
-      JSON.stringify({ nickname: 'nick', name: 'room', peer_count: 2, ready: true, last_updated: Math.floor(Date.now() / 1000) }),
-    );
     fs.writeFileSync(nodeFile, JSON.stringify({ node: 'worker', node_icon: 'R', graph: 'dev-team', graph_icon: 'P' }));
     let plain: string;
     try {
-      plain = stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' }));
+      plain = withGossipDaemons([{ state: ownedState({ nickname: 'nick', name: 'room', peer_count: 2 }) }], () =>
+        stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' })),
+      );
     } finally {
-      fs.rmSync(gossipFile);
       fs.rmSync(nodeFile);
     }
     const gossipAt = plain.indexOf(' #room 2 ');
@@ -461,3 +433,294 @@ describe('segment order', () => {
     expect(modelAt).toBeGreaterThan(nodeAt);
   });
 });
+
+describe('fitting to the terminal width', () => {
+  // One render per width, read back through the STATUSLINE_DEBUG record, which
+  // carries what was shown in full, what lost its right half, and what dropped.
+  type SegmentWidths = { name: string; width: number; collapsed_width: number };
+  type FitRecord = {
+    cols: number;
+    total: number;
+    included: string[];
+    collapsed: string[];
+    dropped: string[];
+    segs: SegmentWidths[];
+  };
+  type Fit = { plain: string; record: FitRecord };
+
+  const rateSession = (fiveHour: number) => ({
+    model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
+    context_window: { used_percentage: 42 },
+    workspace: { current_dir: '/Users/x/proj' },
+    rate_limits: { five_hour: { used_percentage: fiveHour }, seven_day: { used_percentage: 12 } },
+  });
+
+  // A fake agent-gossip that always fails, so the role pill's graph counts
+  // never reach a real daemon (and never add a spawn's latency to a sweep).
+  const fakeBinDir = fs.mkdtempSync(`${os.tmpdir()}/statusline-fit-bin-`);
+  fs.writeFileSync(`${fakeBinDir}/agent-gossip`, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const fakePath = `${fakeBinDir}:${process.env.PATH ?? ''}`;
+  afterAll(() => fs.rmSync(fakeBinDir, { recursive: true, force: true }));
+
+  function fitAt(cols: number, session: unknown = rateSession(30)): Fit {
+    const logDir = fs.mkdtempSync(`${os.tmpdir()}/statusline-fit-`);
+    const logPath = `${logDir}/log.jsonl`;
+    try {
+      const plain = stripAnsi(
+        render(session, {
+          PATH: fakePath,
+          STATUSLINE_DEBUG_COLS: String(cols),
+          STATUSLINE_DEBUG: '1',
+          STATUSLINE_DEBUG_LOG: logPath,
+        }),
+      ).replace(/\n$/, '');
+      const record = JSON.parse(fs.readFileSync(logPath, 'utf8').trim()) as FitRecord;
+      return { plain, record };
+    } finally {
+      fs.rmSync(logDir, { recursive: true, force: true });
+    }
+  }
+
+  // Every two-tone pill on one line: role (node + graph), gossip, model, rate,
+  // plus the one-tone dir and git. Priority order is role, gossip, model, dir,
+  // rate, git. The gossip state is stamped in the future so it stays "alive"
+  // for the whole sweep, which takes longer than the 30s staleness window.
+  const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
+  function withFullLine<T>(run: () => T, node: Record<string, unknown> = {}): T {
+    fs.mkdirSync('/tmp/agent-graph', { recursive: true });
+    fs.writeFileSync(
+      nodeFile,
+      JSON.stringify({ pid: process.pid, node: 'worker', node_icon: 'N', graph: 'dev-team', graph_icon: 'G', name: 'inst42', ...node }),
+    );
+    try {
+      return withGossipDaemons(
+        [{ state: ownedState({ gossip: 'G1', nickname: 'nick', name: 'room', peer_count: 3, last_updated: Math.floor(Date.now() / 1000) + 3600 }) }],
+        run,
+      );
+    } finally {
+      fs.rmSync(nodeFile, { force: true });
+    }
+  }
+
+  const MAX_COLS = 150;
+  const sweep = new Map<number, Fit>();
+  let sweepDone = false;
+  function fullSweep(): Map<number, Fit> {
+    if (!sweepDone) {
+      withFullLine(() => {
+        for (let cols = MAX_COLS; cols >= 1; cols--) sweep.set(cols, fitAt(cols));
+      });
+      sweepDone = true;
+    }
+    return sweep;
+  }
+  const widthsOf = (record: FitRecord) => new Map(record.segs.map((s) => [s.name, s]));
+  const isTwoTone = (s: SegmentWidths) => s.width !== s.collapsed_width;
+  const expandedCount = (record: FitRecord) => record.included.length - record.collapsed.length;
+  const SWEEP_TIMEOUT = 120_000;
+
+  describe('rate pill', () => {
+    test('puts 7d on the left and 5h on the right', () => {
+      const { plain } = fitAt(400);
+      expect(plain).toContain(` 7d 12% ${pillRight}`);
+      expect(plain.indexOf(' 5h 30% ')).toBeGreaterThan(plain.indexOf(' 7d 12% '));
+    });
+
+    test('never draws the 5h half at 0%', () => {
+      const { plain, record } = fitAt(400, rateSession(0));
+      expect(plain).toContain(` 7d 12% ${pillRight}`);
+      expect(plain).not.toContain('5h');
+      expect(isTwoTone(widthsOf(record).get('rate')!)).toBe(false);
+    });
+
+    test('still draws 5h at 1%', () => {
+      expect(fitAt(400, rateSession(1)).plain).toContain(' 5h 1% ');
+    });
+
+    test('a one-tone rate pill (5h at 0%) is never reported as collapsed', () => {
+      for (const cols of [60, 50, 45, 40]) {
+        expect(fitAt(cols, rateSession(0)).record.collapsed).not.toContain('rate');
+      }
+    });
+
+    test('collapsing keeps 7d and closes the pill right after it', () => {
+      const full = fitAt(400).record;
+      const gutter = 400 - full.cols;
+      const rate = widthsOf(full).get('rate')!;
+      expect(rate.width - rate.collapsed_width).toBeGreaterThan(1);
+      // One column short of the full line: only the lowest-priority right half goes.
+      const { plain, record } = fitAt(full.total + gutter - 1);
+      expect(record.dropped).toEqual([]);
+      expect(record.collapsed).toEqual(['rate']);
+      expect(plain).toContain(` 7d 12% ${pillRight}`);
+      expect(plain).not.toContain('5h');
+      expect(plain).toContain(' 42% ');
+    });
+  });
+
+  describe('when everything fits', () => {
+    test('shows every segment in full', () => {
+      const { plain, record } = fitAt(400);
+      expect(record.collapsed).toEqual([]);
+      expect(record.dropped).toEqual([]);
+      expect(plain).toContain(' 42% ');
+      expect(plain).toContain(' 5h 30% ');
+    });
+
+    test('fits exactly at the full width, and loses a right half one column below', () => {
+      const full = fitAt(400).record;
+      const gutter = 400 - full.cols;
+      const exact = fitAt(full.total + gutter).record;
+      expect(exact.collapsed).toEqual([]);
+      expect(exact.dropped).toEqual([]);
+      expect(exact.total).toBe(full.total);
+      expect(fitAt(full.total + gutter - 1).record.collapsed.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('with role, gossip, model, rate, dir and git on one line', () => {
+    test('the widest render shows every half', () => {
+      const { plain, record } = fullSweep().get(MAX_COLS)!;
+      expect(record.included).toEqual(['role', 'gossip', 'model', 'dir', 'rate', 'git']);
+      expect(record.collapsed).toEqual([]);
+      expect(plain).toContain(` N worker ${pillRight} G inst42 ${pillRight}`);
+      expect(plain).toContain('<nick>');
+      expect(plain).toContain('#room 3');
+    }, SWEEP_TIMEOUT);
+
+    test('never overflows once more than the first segment is shown', () => {
+      for (const { record } of fullSweep().values()) {
+        if (record.included.length > 1) expect(record.total).toBeLessThanOrEqual(record.cols);
+      }
+    }, SWEEP_TIMEOUT);
+
+    test('the collapsed segments are always the lowest-priority two-tone ones shown', () => {
+      for (const { record } of fullSweep().values()) {
+        const widths = widthsOf(record);
+        const twoTone = record.included.filter((n) => isTwoTone(widths.get(n)!));
+        expect(record.collapsed).toEqual(twoTone.slice(twoTone.length - record.collapsed.length));
+      }
+    }, SWEEP_TIMEOUT);
+
+    test('one-tone segments (dir, git) are never reported as collapsed', () => {
+      for (const { record } of fullSweep().values()) {
+        expect(record.collapsed).not.toContain('dir');
+        expect(record.collapsed).not.toContain('git');
+      }
+    }, SWEEP_TIMEOUT);
+
+    test('right halves go lowest priority first: rate, model, gossip, role', () => {
+      const firstCollapsed: string[] = [];
+      for (let cols = MAX_COLS; cols >= 1; cols--) {
+        for (const name of fullSweep().get(cols)!.record.collapsed) {
+          if (!firstCollapsed.includes(name)) firstCollapsed.push(name);
+        }
+      }
+      expect(firstCollapsed).toEqual(['rate', 'model', 'gossip', 'role']);
+    }, SWEEP_TIMEOUT);
+
+    test('a segment drops only when even the fully collapsed line would overflow', () => {
+      let drops = 0;
+      for (const { record } of fullSweep().values()) {
+        if (record.dropped.length === 0) continue;
+        drops++;
+        const widths = widthsOf(record);
+        const collapsedLine =
+          record.included.reduce((sum, n) => sum + widths.get(n)!.collapsed_width, 0) + record.included.length - 1;
+        expect(collapsedLine + 1 + widths.get(record.dropped[0])!.collapsed_width).toBeGreaterThan(record.cols);
+      }
+      expect(drops).toBeGreaterThan(0);
+    }, SWEEP_TIMEOUT);
+
+    test('segments drop from the lowest priority up, and stay dropped as the line narrows', () => {
+      const order = ['role', 'gossip', 'model', 'dir', 'rate', 'git'];
+      let previous = order.length;
+      for (let cols = MAX_COLS; cols >= 1; cols--) {
+        const { record } = fullSweep().get(cols)!;
+        expect(record.included).toEqual(order.slice(0, record.included.length));
+        expect(record.dropped).toEqual(order.slice(record.included.length));
+        expect(record.included.length).toBeLessThanOrEqual(previous);
+        previous = record.included.length;
+      }
+    }, SWEEP_TIMEOUT);
+
+    test('with the same segments shown, a narrower line never shows more right halves', () => {
+      for (let cols = MAX_COLS; cols > 1; cols--) {
+        const wide = fullSweep().get(cols)!.record;
+        const narrow = fullSweep().get(cols - 1)!.record;
+        if (narrow.included.length === wide.included.length) {
+          expect(expandedCount(narrow)).toBeLessThanOrEqual(expandedCount(wide));
+        }
+      }
+    }, SWEEP_TIMEOUT);
+
+    test('the space freed by a dropped segment brings right halves back', () => {
+      let regained = 0;
+      for (let cols = MAX_COLS; cols > 1; cols--) {
+        const wide = fullSweep().get(cols)!.record;
+        const narrow = fullSweep().get(cols - 1)!.record;
+        if (narrow.dropped.length > wide.dropped.length && narrow.collapsed.length < wide.collapsed.length) regained++;
+      }
+      expect(regained).toBeGreaterThan(0);
+    }, SWEEP_TIMEOUT);
+
+    test('a collapsed role pill keeps the node and hides the graph', () => {
+      const fit = [...fullSweep().values()].find(
+        (f) => f.record.collapsed.includes('role') && f.record.included.length > 1,
+      )!;
+      expect(fit).toBeDefined();
+      expect(fit.plain).toContain(` N worker ${pillRight}`);
+      expect(fit.plain).not.toContain('inst42');
+    }, SWEEP_TIMEOUT);
+
+    test('a collapsed gossip pill keeps the nickname and hides the room', () => {
+      const fit = [...fullSweep().values()].find((f) => f.record.collapsed.includes('gossip'))!;
+      expect(fit).toBeDefined();
+      expect(fit.plain).toContain(`<nick> ${pillRight}`);
+      expect(fit.plain).not.toContain('#room');
+    }, SWEEP_TIMEOUT);
+
+    test('a collapsed model pill keeps the name and hides the context %', () => {
+      const fit = [...fullSweep().values()].find((f) => f.record.collapsed.includes('model'))!;
+      expect(fit).toBeDefined();
+      expect(fit.plain).toContain(`Opus 5.5 ${pillRight}`);
+      expect(fit.plain).not.toContain('42%');
+    }, SWEEP_TIMEOUT);
+
+    test('pills are separated by exactly one space at every width', () => {
+      for (const { plain, record } of fullSweep().values()) {
+        expect(plain).not.toContain(`${pillRight}  `);
+        expect(plain.startsWith(' ')).toBe(false);
+        expect(plain.endsWith(' ')).toBe(false);
+        // The printed line is as wide as the record says.
+        expect([...plain].length).toBe(record.total);
+      }
+    }, SWEEP_TIMEOUT);
+
+    test('at the narrowest width only the first segment is left, collapsed', () => {
+      const { plain, record } = fullSweep().get(1)!;
+      expect(record.included).toEqual(['role']);
+      expect(record.collapsed).toEqual(['role']);
+      expect(record.dropped).toEqual(['gossip', 'model', 'dir', 'rate', 'git']);
+      expect(plain).toContain(` N worker ${pillRight}`);
+    }, SWEEP_TIMEOUT);
+
+    test('a node outside a graph is one-tone and is never reported as collapsed', () => {
+      withFullLine(
+        () => {
+          for (const cols of [MAX_COLS, 60, 30, 1]) {
+            expect(fitAt(cols).record.collapsed).not.toContain('role');
+          }
+        },
+        { graph: undefined, name: undefined },
+      );
+    }, SWEEP_TIMEOUT);
+  });
+
+  test('debug record reports a collapsed width no wider than the full width', () => {
+    for (const seg of fitAt(400).record.segs) {
+      expect(seg.collapsed_width).toBeLessThanOrEqual(seg.width);
+    }
+  });
+});
+

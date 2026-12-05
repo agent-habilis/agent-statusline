@@ -225,23 +225,19 @@ function isStatuslineLauncher(command: string): boolean {
   );
 }
 
-// One `ps` pass gives our ancestor chain, the owning harness PID(s), and any
-// running `agent-gossip` daemons. Because agy may invoke statusLine commands
-// directly or via `sh -c`, walk past shell/`bun run` launcher wrappers and stop
-// at the harness process so sibling terminal tabs never match each other's
-// daemons through a shared terminal/multiplexer ancestor.
+// One `ps` pass gives our ancestor chain and the owning harness PID(s).
+// Because agy may invoke statusLine commands directly or via `sh -c`, walk past
+// shell/`bun run` launcher wrappers and stop at the harness process, so sibling
+// terminal tabs never match each other's gossip state through a shared
+// terminal/multiplexer ancestor.
 type ProcessContext = {
   ancestorPids: string[];
-  harnessPids: string[];
   harnessPidSet: Set<string>;
-  parentOf: Map<string, string>;
-  daemonPids: string[];
 };
 
 function collectProcessContext(): ProcessContext {
   const parentOf = new Map<string, string>();
   const commandOf = new Map<string, string>();
-  const daemonPids: string[] = [];
   try {
     const psOutput = Bun.spawnSync(['ps', '-axo', 'pid=,ppid=,command='], { stderr: 'ignore' })
       .stdout.toString();
@@ -251,7 +247,6 @@ function collectProcessContext(): ProcessContext {
       const [, pid, ppid, command] = match;
       parentOf.set(pid, ppid);
       commandOf.set(pid, command);
-      if (/(^|\/)agent-gossip\s/.test(command)) daemonPids.push(pid);
     }
   } catch {
     // Best-effort process discovery; fall back to direct parent only.
@@ -267,18 +262,16 @@ function collectProcessContext(): ProcessContext {
     ancestor = parentOf.get(ancestor) ?? '';
   }
 
-  const harnessPids: string[] = [];
   const harnessPidSet = new Set<string>();
   let current = String(process.ppid);
   for (let depth = 0; depth < 4 && current && Number(current) > 1; depth++) {
     if (harnessPidSet.has(current)) break;
-    harnessPids.push(current);
     harnessPidSet.add(current);
     if (!isStatuslineLauncher(commandOf.get(current) ?? '')) break;
     current = parentOf.get(current) ?? '';
   }
 
-  return { ancestorPids, harnessPids, harnessPidSet, parentOf, daemonPids };
+  return { ancestorPids, harnessPidSet };
 }
 
 // The agent-gossip runtime base is a fixed function of the uid alone (matches
@@ -287,29 +280,33 @@ function collectProcessContext(): ProcessContext {
 // environment.
 const gossipRuntimeBase = `/tmp/agent-gossip-${process.getuid?.() ?? ''}`;
 
-// `agent-gossip session-file --session-pid <pid>` names the per-session state
-// file `<pid>-<start>.json` (previously `<pid>.json`). Match both forms and, if
-// a reused PID ever left a stale sibling behind, prefer the freshest update.
-function readSessionGossipState(pid: string): any | null {
-  const sessionsDir = `${gossipRuntimeBase}/sessions`;
-  let entries: string[];
+// Locate this session's gossip state through the daemon registry. Every
+// daemon has a record, `<gossipRuntimeBase>/locks/<gossip_prefix>-<nick>.lock`,
+// whose first line is one JSON object naming its state file, wherever its
+// launcher put it. A daemon started for an agent session records that session
+// as its owner (`owner_pid`), so ours are the state files whose `owner_pid` is
+// one of our owning harness PIDs. Across several (two gossips, or a record of a
+// dead daemon not swept yet), prefer the freshest update. File reads only.
+function findGossipState(ctx: ProcessContext): any | null {
+  const locksDir = `${gossipRuntimeBase}/locks`;
+  let locks: string[];
   try {
-    entries = fs.readdirSync(sessionsDir);
+    locks = fs.readdirSync(locksDir).filter((entry) => entry.endsWith('.lock'));
   } catch {
     return null;
   }
-  const prefix = `${pid}-`;
-  const legacyName = `${pid}.json`;
   let best: any | null = null;
   let bestUpdated = -1;
-  for (const entry of entries) {
-    if (entry !== legacyName) {
-      if (!entry.startsWith(prefix) || !entry.endsWith('.json')) continue;
-      const startPart = entry.slice(prefix.length, -5);
-      if (!/^\d+$/.test(startPart)) continue;
+  for (const lock of locks) {
+    let record: any;
+    try {
+      record = JSON.parse(fs.readFileSync(`${locksDir}/${lock}`, 'utf8').trim().split('\n')[0] ?? '');
+    } catch {
+      continue;
     }
-    const candidate = readJsonFile(`${sessionsDir}/${entry}`);
-    if (!candidate) continue;
+    if (typeof record?.state_file !== 'string') continue;
+    const candidate = readJsonFile(record.state_file);
+    if (!candidate || !ctx.harnessPidSet.has(String(candidate.owner_pid ?? ''))) continue;
     const updated = Number(candidate.last_updated ?? 0);
     if (updated > bestUpdated) {
       best = candidate;
@@ -317,52 +314,6 @@ function readSessionGossipState(pid: string): any | null {
     }
   }
   return best;
-}
-
-// Locate this session's gossip state: prefer the per-session file written when
-// launched with `--state-file .../sessions/<pid>-<start>.json` (or legacy
-// `<pid>.json`) for our owning harness PID, then fall back to locating a
-// default `<nick>.state.json` via a descendant `agent-gossip` daemon's open
-// files (`lsof`).
-function findGossipState(ctx: ProcessContext): any | null {
-  try {
-    for (const pid of ctx.harnessPids) {
-      const state = readSessionGossipState(pid);
-      if (state) return state;
-    }
-
-    let daemonPid = '';
-    for (const candidate of ctx.daemonPids) {
-      let daemonAncestor = candidate;
-      for (let depth = 0; depth < 4 && daemonAncestor; depth++) {
-        daemonAncestor = ctx.parentOf.get(daemonAncestor) ?? '';
-        if (ctx.harnessPidSet.has(daemonAncestor)) {
-          daemonPid = candidate;
-          break;
-        }
-      }
-      if (daemonPid) break;
-    }
-    if (!daemonPid) return null;
-
-    // `lsof -Fn` prints each open name on an `n…` line; normalize macOS's
-    // `/private/tmp` alias to `/tmp`, then derive the state file from the
-    // directory + `<nick>` stem.
-    const lsofOutput = Bun.spawnSync(['lsof', '-p', daemonPid, '-Fn'], { stderr: 'ignore' })
-      .stdout.toString();
-    const stateSiblingPattern = new RegExp(
-      `^(${gossipRuntimeBase}/[^/]+)/(.+)\\.(?:ipc\\.sock|tracing\\.log)$`,
-    );
-    for (const line of lsofOutput.split('\n')) {
-      if (!line.startsWith('n')) continue;
-      const name = line.slice(1).replace(/^\/private\/tmp\//, '/tmp/');
-      const match = name.match(stateSiblingPattern);
-      if (match) return readJsonFile(`${match[1]}/${match[2]}.state.json`);
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 // Locate an agent-graph node state file across our ancestor chain.
