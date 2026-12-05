@@ -382,6 +382,84 @@ describe('role and gossip via ancestor PID (sh -c)', () => {
       expect(positions[i]).toBeGreaterThan(positions[i - 1]);
     }
   });
+
+  test('discovers <pid>-<start>.json session files via sh -c and ignores stale siblings', () => {
+    const staleFile = `${gossipDir}/${process.pid}-111111.json`;
+    const liveFile = `${gossipDir}/${process.pid}-222222.json`;
+    const now = Math.floor(Date.now() / 1000);
+    fs.mkdirSync(gossipDir, { recursive: true });
+    fs.writeFileSync(
+      staleFile,
+      JSON.stringify({
+        nickname: 'stale-nick',
+        name: 'stale-room',
+        peer_count: 1,
+        ready: true,
+        last_updated: now - 90,
+      }),
+    );
+    fs.writeFileSync(
+      liveFile,
+      JSON.stringify({
+        nickname: 'pane-shade',
+        name: 'exempt-spruce',
+        peer_count: 2,
+        ready: true,
+        last_updated: now,
+      }),
+    );
+    let plain: string;
+    try {
+      plain = stripAnsi(renderViaShell(baseSession({ terminal_width: 320 })));
+    } finally {
+      fs.rmSync(staleFile, { force: true });
+      fs.rmSync(liveFile, { force: true });
+    }
+    expect(plain).toContain(' <pane-shade> ');
+    expect(plain).toContain(' #exempt-spruce 2 ');
+    expect(plain).not.toContain('stale-nick');
+  });
+
+  test('does not leak gossip state from a parent or sibling process above the harness', () => {
+    // Simulate a sibling/parent session: write a session file for this test
+    // runner PID, then spawn an intermediate non-launcher harness process (`node
+    // -e`) that invokes agy-statusline.ts via `sh -c`. Because `node -e` is the
+    // owning harness, `agy-statusline.ts` must stop at `node -e` and not climb
+    // up into this test runner's session file.
+    const outerFile = `${gossipDir}/${process.pid}-999999.json`;
+    fs.mkdirSync(gossipDir, { recursive: true });
+    fs.writeFileSync(
+      outerFile,
+      JSON.stringify({
+        nickname: 'other-tab',
+        name: 'other-room',
+        peer_count: 4,
+        ready: true,
+        last_updated: Math.floor(Date.now() / 1000),
+      }),
+    );
+    try {
+      const childHarness = Bun.spawnSync(
+        [
+          'bun',
+          '-e',
+          `const r = Bun.spawnSync(['sh', '-c', 'bun run ' + JSON.stringify(process.argv[1])], { stdin: Buffer.from(process.argv[2]) }); process.stdout.write(r.stdout);`,
+          SCRIPT,
+          JSON.stringify(baseSession({ terminal_width: 320 })),
+        ],
+        {
+          env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+          stderr: 'pipe',
+        },
+      );
+      expect(childHarness.exitCode).toBe(0);
+      const plain = stripAnsi(childHarness.stdout.toString());
+      expect(plain).not.toContain('other-tab');
+      expect(plain).not.toContain('#other-room');
+    } finally {
+      fs.rmSync(outerFile, { force: true });
+    }
+  });
 });
 
 describe('plug and unplug for agy (isolated HOME)', () => {

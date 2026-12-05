@@ -145,12 +145,12 @@ function contractDirectory(directory: string): string {
 
 // --- agent-gossip state ---
 // The agent-gossip daemon writes a per-session state file under its
-// uid-scoped runtime base at /tmp/agent-gossip-<uid>/sessions/<pid>.json,
-// keyed by the pid of the harness process the daemon was launched from
-// ($PPID of the skill's shell — this pi process, hence process.pid here).
-// The daemon refreshes last_updated every ~10s even when membership is
-// unchanged, so a fresh timestamp == alive. Keep the staleness window
-// ~3x that cadence (30s). `ready` stays false until the daemon serves IPC.
+// uid-scoped runtime base at /tmp/agent-gossip-<uid>/sessions/<pid>-<start>.json
+// (previously <pid>.json), keyed by the pid of the harness process the daemon
+// was launched from ($PPID of the skill's shell — this pi process, hence
+// process.pid here). The daemon refreshes last_updated every ~10s even when
+// membership is unchanged, so a fresh timestamp == alive. Keep the staleness
+// window ~3x that cadence (30s). `ready` stays false until the daemon serves IPC.
 const GOSSIP_RUNTIME_BASE = `/tmp/agent-gossip-${process.getuid?.() ?? ""}`;
 
 interface GossipState {
@@ -168,17 +168,39 @@ interface GossipState {
 
 function readGossipState(): GossipState | null {
 	try {
-		const raw = fs.readFileSync(`${GOSSIP_RUNTIME_BASE}/sessions/${process.pid}.json`, "utf8");
-		const s = JSON.parse(raw) as GossipState;
-
+		const sessionsDir = `${GOSSIP_RUNTIME_BASE}/sessions`;
+		const entries = fs.readdirSync(sessionsDir);
+		const pid = String(process.pid);
+		const prefix = `${pid}-`;
+		const legacyName = `${pid}.json`;
 		const now = Math.floor(Date.now() / 1000);
-		if (!s.last_updated || now - s.last_updated >= 30) return null; // stale == daemon gone
-		if (s.ready === false) return null; // daemon not serving IPC yet
-		if (!s.nickname || !s.name) return null; // require both, like the reference
 
-		return s;
+		let best: GossipState | null = null;
+		let bestUpdated = -1;
+		for (const entry of entries) {
+			if (entry !== legacyName) {
+				if (!entry.startsWith(prefix) || !entry.endsWith(".json")) continue;
+				const startPart = entry.slice(prefix.length, -5);
+				if (!/^\d+$/.test(startPart)) continue;
+			}
+			let s: GossipState;
+			try {
+				s = JSON.parse(fs.readFileSync(`${sessionsDir}/${entry}`, "utf8")) as GossipState;
+			} catch {
+				continue;
+			}
+			if (!s.last_updated || now - s.last_updated >= 30) continue; // stale == daemon gone
+			if (s.ready === false) continue; // daemon not serving IPC yet
+			if (!s.nickname || !s.name) continue; // require both, like the reference
+			if (s.last_updated > bestUpdated) {
+				best = s;
+				bestUpdated = s.last_updated;
+			}
+		}
+
+		return best;
 	} catch {
-		return null; // file missing or unparseable
+		return null; // directory missing or unreadable
 	}
 }
 

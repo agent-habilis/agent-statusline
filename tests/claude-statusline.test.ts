@@ -278,10 +278,11 @@ describe('role segment counts', () => {
 });
 
 describe('gossip segment', () => {
-  const gossipFile = `/tmp/agent-gossip-${process.getuid!()}/sessions/${process.pid}.json`;
+  const sessionsDir = `/tmp/agent-gossip-${process.getuid!()}/sessions`;
+  const gossipFile = `${sessionsDir}/${process.pid}.json`;
 
   test('shows the nickname in angle brackets and the room with a #', () => {
-    fs.mkdirSync(`/tmp/agent-gossip-${process.getuid!()}/sessions`, { recursive: true });
+    fs.mkdirSync(sessionsDir, { recursive: true });
     fs.writeFileSync(
       gossipFile,
       JSON.stringify({ nickname: 'nick', name: 'room', peer_count: 2, ready: true, last_updated: Math.floor(Date.now() / 1000) }),
@@ -294,6 +295,41 @@ describe('gossip segment', () => {
     }
     expect(plain).toContain(' <nick> ');
     expect(plain).toContain(' #room 2 ');
+  });
+
+  test('reads <pid>-<start>.json session files and prefers the freshest over a stale sibling', () => {
+    const staleFile = `${sessionsDir}/${process.pid}-1000.json`;
+    const liveFile = `${sessionsDir}/${process.pid}-2000.json`;
+    const stderrFile = `${sessionsDir}/${process.pid}-2000.stderr`;
+    const lookalikeFile = `${sessionsDir}/${process.pid}0-9999.json`;
+    const now = Math.floor(Date.now() / 1000);
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(
+      staleFile,
+      JSON.stringify({ nickname: 'old-nick', name: 'old-room', peer_count: 1, ready: true, last_updated: now - 120 }),
+    );
+    fs.writeFileSync(
+      liveFile,
+      JSON.stringify({ nickname: 'live-nick', name: 'live-room', peer_count: 3, ready: true, last_updated: now }),
+    );
+    fs.writeFileSync(stderrFile, 'not json');
+    fs.writeFileSync(
+      lookalikeFile,
+      JSON.stringify({ nickname: 'other-nick', name: 'other-room', peer_count: 9, ready: true, last_updated: now + 10 }),
+    );
+    let plain: string;
+    try {
+      plain = stripAnsi(render(sessionWith({ id: 'claude-opus-5-5', display_name: 'Opus 5.5' }), { STATUSLINE_DEBUG_COLS: '400' }));
+    } finally {
+      fs.rmSync(staleFile, { force: true });
+      fs.rmSync(liveFile, { force: true });
+      fs.rmSync(stderrFile, { force: true });
+      fs.rmSync(lookalikeFile, { force: true });
+    }
+    expect(plain).toContain(' <live-nick> ');
+    expect(plain).toContain(' #live-room 3 ');
+    expect(plain).not.toContain('old-nick');
+    expect(plain).not.toContain('other-nick');
   });
 });
 

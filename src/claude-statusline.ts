@@ -82,6 +82,38 @@ function readProcessField(field: string, processId: string): string {
 // environment.
 const gossipRuntimeBase = `/tmp/agent-gossip-${process.getuid?.() ?? ''}`;
 
+// `agent-gossip session-file --session-pid <pid>` names the per-session state
+// file `<pid>-<start>.json` (previously `<pid>.json`). Match both forms and, if
+// a reused PID ever left a stale sibling behind, prefer the freshest update.
+function readSessionGossipState(pid: string): any | null {
+  const sessionsDir = `${gossipRuntimeBase}/sessions`;
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(sessionsDir);
+  } catch {
+    return null;
+  }
+  const prefix = `${pid}-`;
+  const legacyName = `${pid}.json`;
+  let best: any | null = null;
+  let bestUpdated = -1;
+  for (const entry of entries) {
+    if (entry !== legacyName) {
+      if (!entry.startsWith(prefix) || !entry.endsWith('.json')) continue;
+      const startPart = entry.slice(prefix.length, -5);
+      if (!/^\d+$/.test(startPart)) continue;
+    }
+    const candidate = readJsonFile(`${sessionsDir}/${entry}`);
+    if (!candidate) continue;
+    const updated = Number(candidate.last_updated ?? 0);
+    if (updated > bestUpdated) {
+      best = candidate;
+      bestUpdated = updated;
+    }
+  }
+  return best;
+}
+
 // Locate the gossip state file the daemon launched without `--state-file`
 // writes by default: `<gossipRuntimeBase>/<gossip_prefix>/<nick>.state.json`.
 // The filename is keyed by session+nick, not by PID, so find THIS session's
@@ -359,16 +391,17 @@ try {
 // crates/agent-habilis-mesh/src/util/tuning.rs.
 //
 // Two launch styles exist: a daemon started with `--state-file
-// .../sessions/${PPID}.json` (what the skills do) writes that per-session path
-// (cheap to read by our own PPID), while one started without it writes a
-// default `.../<gossip_prefix>/<nick>.state.json`. Prefer the PPID file, then
+// .../sessions/<pid>-<start>.json` (what the skills do; previously
+// `<pid>.json`) writes that per-session path (cheap to read by our own PPID),
+// while one started without it writes a default
+// `.../<gossip_prefix>/<nick>.state.json`. Prefer the PPID session file, then
 // fall back to locating the default file via the daemon process
 // (findGossipStatePath). `ready` is false until the daemon's event loop is
 // serving IPC; a pre-`ready` (old-binary) file omits the field, so only an
 // explicit false hides the pill.
 const GOSSIP_STALENESS_SECONDS = 30;
 let gossipSegment = '';
-let gossipState = readJsonFile(`${gossipRuntimeBase}/sessions/${claudeProcessId}.json`);
+let gossipState = readSessionGossipState(claudeProcessId);
 if (!gossipState) {
   const defaultPath = findGossipStatePath(claudeProcessId);
   if (defaultPath) gossipState = readJsonFile(defaultPath);
