@@ -7,9 +7,9 @@
  * Colors: Tokyo Night Storm (https://github.com/folke/tokyonight.nvim)
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import type { AssistantMessage } from "@mariozechner/pi-ai";
-import { visibleWidth } from "@mariozechner/pi-tui";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import fs from "node:fs";
 
 // --- Nerd Font glyphs (powerline rounded) ---
@@ -206,17 +206,19 @@ function readGossipState(): GossipState | null {
 // --- Segment builders ---
 // Model + context usage in one pill, like the Claude Code statusline.
 // The vendor prefix ("moonshotai/") is dropped to match its short names.
-function buildModelSegment(ctx: ExtensionContext): string {
+export function buildModelSegment(ctx: ExtensionContext): string {
 	const modelId = ctx.model?.id || "unknown";
 	const name = truncate(modelId.slice(modelId.indexOf("/") + 1), 32);
 
 	const contextUsage = ctx.getContextUsage();
-	const [base, dark] = contextUsage && contextUsage.percent > 90 ? [RED, DRED] : [TEAL, DTEAL];
+	// percent is null right after a compaction, until the next LLM response.
+	// Treat it as unknown: show "?" and never color red.
+	const pct = contextUsage?.percent ?? null;
+	const [base, dark] = pct !== null && pct > 90 ? [RED, DRED] : [TEAL, DTEAL];
 	const modelHalf = `${ansiFg(base)}${PILL_LEFT}${ansiBg(base)}${DARK_FG} ${ICON_BRAIN} ${name} ${RESET}`;
 	if (!contextUsage) return `${modelHalf}${ansiFg(base)}${PILL_RIGHT}${RESET}`;
 
-	const pct = contextUsage.percent;
-	const pctDisplay = pct % 1 === 0 ? pct.toFixed(0) : pct.toFixed(1);
+	const pctDisplay = pct === null ? "?" : pct % 1 === 0 ? pct.toFixed(0) : pct.toFixed(1);
 
 	return (
 		modelHalf +
