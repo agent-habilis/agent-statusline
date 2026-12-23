@@ -1,7 +1,7 @@
 // Black-box tests for the Antigravity CLI (agy) statusline: spawn the real
 // script with a controlled env and an agy session payload on stdin, then
 // assert on what it renders.
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -52,6 +52,16 @@ function renderViaShell(session: unknown, env: Record<string, string> = {}): str
   }
   return result.stdout.toString();
 }
+
+// The script takes the node state of its nearest ancestor that has one. When the
+// test run is inside an agent that holds a graph node, that is the agent's file.
+// An empty state for this process, the nearest ancestor, hides it.
+const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
+beforeEach(() => {
+  fs.mkdirSync('/tmp/agent-graph', { recursive: true });
+  fs.writeFileSync(nodeFile, '{}');
+});
+afterEach(() => fs.rmSync(nodeFile, { force: true }));
 
 const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, '');
 const printableWidth = (text: string) => Array.from(stripAnsi(text).trimEnd()).length;
@@ -356,7 +366,6 @@ describe('terminal width awareness', () => {
 
 describe('role segment', () => {
   // The nearest ancestor of the script is this test process.
-  const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
   const graphNode = { node: 'worker', node_icon: 'N', graph: 'dev-team', graph_icon: 'G' };
 
   function renderWithNode(state: Record<string, unknown>): string {
@@ -396,8 +405,86 @@ describe('role segment', () => {
   });
 });
 
+describe('role segment counts', () => {
+  const cacheFile = `/tmp/statusline-cache/graph-${process.pid}.json`;
+  const gossipId = 'FD4qwgQxZTV7s8nfLVGA98pFjtWUr3jV9MFk1A8QxH7gK2ZsoQJnx5ZZTrHksxB2nt';
+  const inGraph = (nickname: string, node: string, joinedAt = 10) => ({
+    nickname,
+    instance: 'i1',
+    graph: 'squad',
+    hash: 'h1',
+    node,
+    joined_at: joinedAt,
+  });
+
+  // `peers` is the meta document, keyed by session public key; this session is
+  // `key-me`. A null `peers` makes the fake agent-gossip fail.
+  function renderWithPeers(
+    peers: Record<string, unknown> | null,
+    absent: string[] = [],
+    state: Record<string, unknown> = {},
+  ): string {
+    const binDir = fs.mkdtempSync('/tmp/fake-agent-gossip-');
+    const metaFile = `${binDir}/meta.json`;
+    fs.writeFileSync(metaFile, JSON.stringify({ ok: true, document: peers, absent }));
+    // Like the real binary, reject a gossip that is not the id.
+    const body = peers === null ? 'exit 1' : `[ "$4" = "${gossipId}" ] || exit 1\ncat ${metaFile}`;
+    fs.writeFileSync(`${binDir}/agent-gossip`, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    fs.writeFileSync(nodeFile, JSON.stringify({ node: 'worker', node_icon: 'N', graph: 'squad', graph_icon: 'G', name: 'a3f9c1d' }));
+    fs.rmSync(cacheFile, { force: true });
+    try {
+      return withGossipStates(
+        [ownedState({ gossip: gossipId, nickname: 'me', pubkey: 'key-me', name: 'fin-lion', ...state })],
+        () => stripAnsi(render(baseSession({ terminal_width: 400 }), { PATH: `${binDir}:${process.env.PATH}` })),
+      );
+    } finally {
+      fs.rmSync(binDir, { recursive: true });
+      fs.rmSync(cacheFile, { force: true });
+    }
+  }
+
+  test('shows the position in the node and the peers of the graph', () => {
+    const plain = renderWithPeers({
+      'key-me': inGraph('me', 'worker', 20),
+      'key-a': inGraph('a', 'worker', 10),
+      'key-b': inGraph('b', 'advisor', 30),
+    });
+    expect(plain).toContain(` N worker 2/2 ${pillRight} G a3f9c1d 3 ${pillRight}`);
+  });
+
+  test('does not count an absent peer or a peer of another graph', () => {
+    const plain = renderWithPeers(
+      {
+        'key-me': inGraph('me', 'worker'),
+        'key-gone': inGraph('gone', 'worker'),
+        'key-other': { ...inGraph('other', 'worker'), hash: 'h2' },
+      },
+      ['key-gone'],
+    );
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d 1 ${pillRight}`);
+  });
+
+  test('counts two peers that share a nickname apart, and orders them by key', () => {
+    const later = renderWithPeers({ 'key-me': inGraph('me', 'worker'), 'key-z': inGraph('me', 'worker') });
+    expect(later).toContain(` N worker 1/2 ${pillRight} G a3f9c1d 2 ${pillRight}`);
+    const earlier = renderWithPeers({ 'key-me': inGraph('me', 'worker'), 'key-a': inGraph('me', 'worker') });
+    expect(earlier).toContain(` N worker 2/2 ${pillRight} G a3f9c1d 2 ${pillRight}`);
+  });
+
+  test('orders peers with the same join time by nickname before key', () => {
+    const plain = renderWithPeers({ 'key-me': inGraph('me', 'worker'), 'key-z': inGraph('ann', 'worker') });
+    expect(plain).toContain(` N worker 2/2 ${pillRight}`);
+  });
+
+  test('shows no numbers without a pubkey or when agent-gossip fails', () => {
+    const bare = ` N worker ${pillRight} G a3f9c1d ${pillRight}`;
+    const peers = { 'key-me': inGraph('me', 'worker') };
+    expect(renderWithPeers(peers, [], { pubkey: undefined })).toContain(bare);
+    expect(renderWithPeers(null)).toContain(bare);
+  });
+});
+
 describe('role and gossip via ancestor PID (sh -c)', () => {
-  const nodeFile = `/tmp/agent-graph/${process.pid}.json`;
   const cacheFile = `/tmp/statusline-cache/graph-${process.pid}.json`;
 
   test('discovers role and gossip through sh -c and orders role -> gossip -> mode -> model -> effort -> dir -> rate -> git -> subagents -> tasks', () => {
