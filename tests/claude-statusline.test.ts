@@ -334,6 +334,15 @@ describe('role segment counts', () => {
     expect(second).toContain(` N worker 2/2 ${pillRight}`);
   });
 
+  test('orders peers with the same join time by nickname before key', () => {
+    // `key-me` sorts before `key-z`, but `ann` sorts before `me`.
+    const plain = withPeers({
+      me: inGraph('worker', 10),
+      z: { ...inGraph('worker', 10), nickname: 'ann' },
+    });
+    expect(plain).toContain(` N worker 2/2 ${pillRight}`);
+  });
+
   test('counts two peers that share a nickname apart, and orders them by key', () => {
     const peers = {
       me: inGraph('worker', 10),
@@ -347,7 +356,12 @@ describe('role segment counts', () => {
   });
 
   test('shows no numbers when the state file has no pubkey', () => {
-    const plain = withPeers({ me: inGraph('worker') }, [], { pubkey: undefined });
+    // A full entry under the key "": a script that reads it without a pubkey
+    // would show counts.
+    const plain = renderWithMeta(
+      { ok: true, document: { '': { nickname: 'me', ...inGraph('worker') } }, absent: [] },
+      { pubkey: undefined },
+    );
     expect(plain).toContain(` N worker ${pillRight} G a3f9c1d ${pillRight}`);
   });
 

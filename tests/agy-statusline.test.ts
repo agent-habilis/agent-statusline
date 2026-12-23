@@ -478,7 +478,9 @@ describe('role segment counts', () => {
 
   test('shows no numbers without a pubkey or when agent-gossip fails', () => {
     const bare = ` N worker ${pillRight} G a3f9c1d ${pillRight}`;
-    const peers = { 'key-me': inGraph('me', 'worker') };
+    // A full entry under the key "": a script that reads it without a pubkey
+    // would show counts.
+    const peers = { '': inGraph('me', 'worker') };
     expect(renderWithPeers(peers, [], { pubkey: undefined })).toContain(bare);
     expect(renderWithPeers(null)).toContain(bare);
   });
