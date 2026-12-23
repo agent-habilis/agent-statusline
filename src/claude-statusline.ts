@@ -180,7 +180,11 @@ function readRoomMemberCount(roomName: string, roomRoot: string): number {
 // holds only this agent's own. `agent-gossip meta get` is a process spawn, so
 // the result is cached like the room count above.
 type GraphCounts = { nodePosition: number; nodeCount: number; graphCount: number };
-function readGraphCounts(gossipId: string, nickname: string): GraphCounts | null {
+function readGraphCounts(
+  gossipId: string,
+  nickname: string,
+  pubkey: string,
+): GraphCounts | null {
   const cacheDirectory = STATUSLINE_CACHE_DIRECTORY;
   const cacheFile = `${cacheDirectory}/graph-${claudeProcessId}.json`;
   try {
@@ -197,9 +201,12 @@ function readGraphCounts(gossipId: string, nickname: string): GraphCounts | null
       { stderr: 'ignore' },
     );
     const meta = JSON.parse(result.stdout.toString());
-    const peers: Record<string, any> = meta?.document?.peers ?? {};
+    // The document and `absent` are both keyed by session public key. Two
+    // peers can share a nickname, so no entry is looked up by one.
+    const peers: Record<string, any> = meta?.document ?? {};
     const absent = new Set<string>(meta?.absent ?? []);
-    const own = peers[nickname];
+    const own = peers[pubkey];
+    const ownNickname = String(own?.nickname ?? '');
     if (own?.instance && own?.hash && own?.node) {
       // The position is a rank, so it has no holes when a peer leaves. A
       // peer that has no `joined_at` (an older skill) sorts after the others.
@@ -208,14 +215,18 @@ function readGraphCounts(gossipId: string, nickname: string): GraphCounts | null
       let nodePosition = 1;
       let nodeCount = 0;
       let graphCount = 0;
-      for (const [peerNickname, peer] of Object.entries<any>(peers)) {
-        if (absent.has(peerNickname) || !peer?.node) continue;
+      for (const [peerKey, peer] of Object.entries<any>(peers)) {
+        if (absent.has(peerKey) || !peer?.node) continue;
         if (peer.instance !== own.instance || peer.hash !== own.hash) continue;
         graphCount++;
         if (peer.node !== own.node) continue;
         nodeCount++;
         const peerJoinedAt = joinedAt(peer);
-        if (peerJoinedAt < ownJoinedAt || (peerJoinedAt === ownJoinedAt && peerNickname < nickname)) {
+        const peerNickname = String(peer.nickname ?? '');
+        // Ties on the join time go by nickname, then by key.
+        const sortsFirst =
+          peerNickname < ownNickname || (peerNickname === ownNickname && peerKey < pubkey);
+        if (peerJoinedAt < ownJoinedAt || (peerJoinedAt === ownJoinedAt && sortsFirst)) {
           nodePosition++;
         }
       }
@@ -422,8 +433,11 @@ if (currentNode) {
   const nodeIcon = String(nodeState?.node_icon ?? roleIcon);
   const graphNickname = String(gossipState?.nickname ?? '');
   const graphGossipId = String(gossipState?.gossip ?? '');
+  const graphPubkey = String(gossipState?.pubkey ?? '');
   const graphCounts =
-    graphNickname && graphGossipId ? readGraphCounts(graphGossipId, graphNickname) : null;
+    graphNickname && graphGossipId && graphPubkey
+      ? readGraphCounts(graphGossipId, graphNickname, graphPubkey)
+      : null;
   const nodeCountSuffix =
     graphCounts && graphCounts.nodeCount > 1
       ? ` ${graphCounts.nodePosition}/${graphCounts.nodeCount}`

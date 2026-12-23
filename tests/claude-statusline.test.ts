@@ -185,7 +185,8 @@ describe('role segment', () => {
     fs.mkdirSync('/tmp/agent-graph', { recursive: true });
     fs.writeFileSync(stateFile, JSON.stringify(state));
     try {
-      return stripAnsi(render(session));
+      // A fixed width: a narrow pane would otherwise collapse the graph half.
+      return stripAnsi(render(session, { STATUSLINE_DEBUG_COLS: '400' }));
     } finally {
       fs.rmSync(stateFile);
     }
@@ -234,10 +235,22 @@ describe('role segment counts', () => {
     node,
     ...(joinedAt === undefined ? {} : { joined_at: joinedAt }),
   });
-  const withPeers = (peers: Record<string, unknown>, absent: string[] = []) =>
-    renderWithMeta({ ok: true, document: { peers }, absent });
+  // The meta document and `absent` are keyed by session public key. Each entry
+  // here takes its key in `peers` as its nickname unless it names one.
+  const keyOf = (name: string) => `key-${name}`;
+  const withPeers = (peers: Record<string, object>, absent: string[] = [], state: object = {}) =>
+    renderWithMeta(
+      {
+        ok: true,
+        document: Object.fromEntries(
+          Object.entries(peers).map(([name, peer]) => [keyOf(name), { nickname: name, ...peer }]),
+        ),
+        absent: absent.map(keyOf),
+      },
+      state,
+    );
 
-  function renderWithMeta(meta: unknown | null): string {
+  function renderWithMeta(meta: unknown | null, state: object = {}): string {
     const binDir = fs.mkdtempSync('/tmp/fake-agent-gossip-');
     const metaFile = `${binDir}/meta.json`;
     fs.writeFileSync(metaFile, JSON.stringify(meta));
@@ -248,7 +261,18 @@ describe('role segment counts', () => {
     fs.writeFileSync(nodeFile, JSON.stringify({ node: 'worker', node_icon: 'N', graph: 'squad', graph_icon: 'G', name: 'a3f9c1d' }));
     try {
       return withGossipDaemons(
-        [{ state: ownedState({ gossip: gossipId, nickname: 'me', name: 'fin-lion', peer_count: 3 }) }],
+        [
+          {
+            state: ownedState({
+              gossip: gossipId,
+              nickname: 'me',
+              pubkey: keyOf('me'),
+              name: 'fin-lion',
+              peer_count: 3,
+              ...state,
+            }),
+          },
+        ],
         () => stripAnsi(render(session, { PATH: `${binDir}:${process.env.PATH}`, STATUSLINE_DEBUG_COLS: '400' })),
       );
     } finally {
@@ -308,6 +332,23 @@ describe('role segment counts', () => {
     expect(first).toContain(` N worker 1/2 ${pillRight}`);
     const second = withPeers({ me: inGraph('worker', 10), ann: inGraph('worker', 10) });
     expect(second).toContain(` N worker 2/2 ${pillRight}`);
+  });
+
+  test('counts two peers that share a nickname apart, and orders them by key', () => {
+    const peers = {
+      me: inGraph('worker', 10),
+      other: { ...inGraph('worker', 10), nickname: 'me' },
+    };
+    expect(withPeers(peers)).toContain(` N worker 1/2 ${pillRight} G a3f9c1d 2 ${pillRight}`);
+    // `key-ann` sorts before `key-me`.
+    const earlierKey = { me: peers.me, ann: peers.other };
+    expect(withPeers(earlierKey)).toContain(` N worker 2/2 ${pillRight} G a3f9c1d 2 ${pillRight}`);
+    expect(withPeers(earlierKey, ['ann'])).toContain(` N worker ${pillRight} G a3f9c1d 1 ${pillRight}`);
+  });
+
+  test('shows no numbers when the state file has no pubkey', () => {
+    const plain = withPeers({ me: inGraph('worker') }, [], { pubkey: undefined });
+    expect(plain).toContain(` N worker ${pillRight} G a3f9c1d ${pillRight}`);
   });
 
   test('puts a peer without a join time after the peers with one', () => {
