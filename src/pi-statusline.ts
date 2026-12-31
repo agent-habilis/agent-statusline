@@ -27,6 +27,13 @@ const ICON_ARROW_UP = "△";
 const ICON_BRANCH = "\u{F062C}"; // 󰘬
 const ICON_MEMORY = "\u{F035B}"; // 󰍛
 const ICON_CHAT = "\u{F0EDE}";
+const ICON_LAPTOP = "\u{F0322}";
+const ICON_DESKTOP = "\u{F01C4}";
+const ICON_TOWER = "\u{F01C5}";
+const ICON_SERVER = "\u{F048B}";
+const ICON_UNKNOWN_COMPUTER = "\u{F0379}";
+const ICON_NETWORK = "\u{F0317}";
+const ICON_INTERNET = "\u{F01E7}";
 const ICON_CLIPBOARD = "\u{F0192}"; // 󰆒 nf-md-clipboard_text
 const ICON_PLAY = "\u{F040A}"; // 󰐊 nf-md-play
 
@@ -167,6 +174,8 @@ interface GossipState {
 	pid?: number;
 	owner_pid?: number;
 	gossip?: string;
+	visibility?: string;
+	computer?: string;
 }
 
 function readGossipState(): GossipState | null {
@@ -264,7 +273,34 @@ function buildSessionSegment(ctx: ExtensionContext): string {
 	);
 }
 
-function buildGossipSegment(): string | null {
+// The room's icon tells its visibility; a local room shows the kind of this
+// computer. The daemon writes both fields to the state file.
+function roomIcon(state: GossipState): string {
+	switch (state.visibility) {
+		case "network":
+			return ICON_NETWORK;
+		case "internet":
+			return ICON_INTERNET;
+		case "local":
+			break;
+		default:
+			return ICON_CHAT;
+	}
+	switch (state.computer) {
+		case "laptop":
+			return ICON_LAPTOP;
+		case "desktop":
+			return ICON_DESKTOP;
+		case "tower":
+			return ICON_TOWER;
+		case "server":
+			return ICON_SERVER;
+		default:
+			return ICON_UNKNOWN_COMPUTER;
+	}
+}
+
+export function buildGossipSegment(): string | null {
 	const s = readGossipState();
 	if (!s) return null;
 
@@ -274,7 +310,7 @@ function buildGossipSegment(): string | null {
 
 	return (
 		`${ansiFg(YELLOW)}${PILL_LEFT}${ansiBg(YELLOW)}${DARK_FG} ${ICON_ROBOT} <${nick}> ${RESET}` +
-		`${ansiFg(YELLOW)}${ansiBg(DYELLOW)}${PILL_RIGHT}${RESET}${ansiBg(DYELLOW)}${DARK_FG} ${ICON_CHAT} #${name} ${peers} ${RESET}${ansiFg(DYELLOW)}${PILL_RIGHT}${RESET}`
+		`${ansiFg(YELLOW)}${ansiBg(DYELLOW)}${PILL_RIGHT}${RESET}${ansiBg(DYELLOW)}${DARK_FG} ${roomIcon(s)} #${name} ${peers} ${RESET}${ansiFg(DYELLOW)}${PILL_RIGHT}${RESET}`
 	);
 }
 

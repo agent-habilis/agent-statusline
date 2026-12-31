@@ -39,6 +39,13 @@ const memoryIcon = '\u{f035b}';
 const directoryIcon = '\u{f0256}';
 const branchIcon = '\u{f062c}';
 const chatIcon = '\u{f0ede}';
+const laptopIcon = '\u{f0322}';
+const desktopIcon = '\u{f01c4}';
+const towerIcon = '\u{f01c5}';
+const serverIcon = '\u{f048b}';
+const unknownComputerIcon = '\u{f0379}';
+const networkIcon = '\u{f0317}';
+const internetIcon = '\u{f01e7}';
 const robotIcon = '\u{f167a}';
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -63,6 +70,33 @@ function contractDirectory(directory: string): string {
     contracted = index === 0 ? segment : `${contracted}/${segment}`;
   });
   return contracted;
+}
+
+// The room's icon tells its visibility; a local room shows the kind of this
+// computer. The daemon writes both fields to the state file.
+function roomIcon(state: any): string {
+  switch (state.visibility) {
+    case 'network':
+      return networkIcon;
+    case 'internet':
+      return internetIcon;
+    case 'local':
+      break;
+    default:
+      return chatIcon;
+  }
+  switch (state.computer) {
+    case 'laptop':
+      return laptopIcon;
+    case 'desktop':
+      return desktopIcon;
+    case 'tower':
+      return towerIcon;
+    case 'server':
+      return serverIcon;
+    default:
+      return unknownComputerIcon;
+  }
 }
 
 function readJsonFile(path: string): any | null {
@@ -264,7 +298,7 @@ if (gossipState) {
   const gossipIsAlive =
     gossipLastUpdated > 0 && nowSeconds - gossipLastUpdated < GOSSIP_STALENESS_SECONDS;
   if (gossipNickname && gossipName && gossipIsAlive && gossipState.ready !== false) {
-    gossipSegment = `${yellowForeground}${pillLeft}${yellowBackground}${darkForeground} ${robotIcon} <${gossipNickname}> ${reset}${yellowForeground}${darkYellowBackground}${pillRight}${reset}${darkYellowBackground}${darkForeground} ${chatIcon} #${gossipName} ${gossipPeerCount} ${reset}${darkYellowForeground}${pillRight}${reset}`;
+    gossipSegment = `${yellowForeground}${pillLeft}${yellowBackground}${darkForeground} ${robotIcon} <${gossipNickname}> ${reset}${yellowForeground}${darkYellowBackground}${pillRight}${reset}${darkYellowBackground}${darkForeground} ${roomIcon(gossipState)} #${gossipName} ${gossipPeerCount} ${reset}${darkYellowForeground}${pillRight}${reset}`;
   }
 }
 

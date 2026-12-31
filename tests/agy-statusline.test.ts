@@ -580,6 +580,37 @@ describe('role and gossip via ancestor PID (sh -c)', () => {
   });
 });
 
+// Each case is a label, the fields the daemon adds to the state file, and the icon.
+const roomIconCases: [string, Record<string, unknown>, string][] = [
+  ['a local room on a laptop', { visibility: 'local', computer: 'laptop' }, '\u{f0322}'],
+  ['a local room on a desktop', { visibility: 'local', computer: 'desktop' }, '\u{f01c4}'],
+  ['a local room on a tower', { visibility: 'local', computer: 'tower' }, '\u{f01c5}'],
+  ['a local room on a server', { visibility: 'local', computer: 'server' }, '\u{f048b}'],
+  ['a local room on a computer that is not known', { visibility: 'local' }, '\u{f0379}'],
+  ['a local room with an odd computer', { visibility: 'local', computer: 'toaster' }, '\u{f0379}'],
+  ['a network room', { visibility: 'network', computer: 'laptop' }, '\u{f0317}'],
+  ['an internet room', { visibility: 'internet', computer: 'laptop' }, '\u{f01e7}'],
+  ['a state file without a visibility', { computer: 'laptop' }, '\u{f0ede}'],
+  ['an odd visibility', { visibility: 'galaxy', computer: 'laptop' }, '\u{f0ede}'],
+];
+
+describe('room visibility icon', () => {
+  const renderRoom = (fields: Record<string, unknown>) =>
+    withGossipStates([ownedState(fields)], () =>
+      stripAnsi(render(baseSession({ terminal_width: 400 }))),
+    );
+
+  const plainWith = (fields: Record<string, unknown>) =>
+    renderRoom({ nickname: 'me', name: 'fin-lion', peer_count: 3, ...fields });
+
+  test.each(roomIconCases)('%s', (_label, fields, icon) => {
+    const plain = plainWith(fields);
+    expect(plain).toContain(` ${icon} #fin-lion 3 `);
+    // The icon changes; the width of the line does not.
+    expect(Array.from(plain)).toHaveLength(Array.from(plainWith({})).length);
+  });
+});
+
 describe('plug and unplug for agy (isolated HOME)', () => {
   test('plug symlinks agy-statusline.ts and merges settings.json; unplug removes both', () => {
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-statusline-home-'));
