@@ -57,6 +57,7 @@ const laptopIcon = '\u{f0322}';
 const desktopIcon = '\u{f01c4}';
 const towerIcon = '\u{f01c5}';
 const serverIcon = '\u{f048b}';
+const miniIcon = '\u{f099f}';
 const unknownComputerIcon = '\u{f0379}';
 const networkIcon = '\u{f0317}';
 const internetIcon = '\u{f01e7}';
@@ -92,6 +93,8 @@ function roomIcon(state: any): string {
       return towerIcon;
     case 'server':
       return serverIcon;
+    case 'mini':
+      return miniIcon;
     default:
       return unknownComputerIcon;
   }

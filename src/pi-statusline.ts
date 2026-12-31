@@ -31,6 +31,7 @@ const ICON_LAPTOP = "\u{F0322}";
 const ICON_DESKTOP = "\u{F01C4}";
 const ICON_TOWER = "\u{F01C5}";
 const ICON_SERVER = "\u{F048B}";
+const ICON_MINI = "\u{F099F}";
 const ICON_UNKNOWN_COMPUTER = "\u{F0379}";
 const ICON_NETWORK = "\u{F0317}";
 const ICON_INTERNET = "\u{F01E7}";
@@ -295,6 +296,8 @@ function roomIcon(state: GossipState): string {
 			return ICON_TOWER;
 		case "server":
 			return ICON_SERVER;
+		case "mini":
+			return ICON_MINI;
 		default:
 			return ICON_UNKNOWN_COMPUTER;
 	}

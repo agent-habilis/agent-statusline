@@ -73,6 +73,7 @@ const roomIconCases: [string, Record<string, unknown>, string][] = [
   ['a local room on a desktop', { visibility: 'local', computer: 'desktop' }, '\u{f01c4}'],
   ['a local room on a tower', { visibility: 'local', computer: 'tower' }, '\u{f01c5}'],
   ['a local room on a server', { visibility: 'local', computer: 'server' }, '\u{f048b}'],
+  ['a local room on a mini', { visibility: 'local', computer: 'mini' }, '\u{f099f}'],
   ['a local room on a computer that is not known', { visibility: 'local' }, '\u{f0379}'],
   ['a local room with an odd computer', { visibility: 'local', computer: 'toaster' }, '\u{f0379}'],
   ['a network room', { visibility: 'network', computer: 'laptop' }, '\u{f0317}'],
