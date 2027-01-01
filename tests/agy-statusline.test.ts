@@ -582,7 +582,7 @@ describe('role and gossip via ancestor PID (sh -c)', () => {
 
 // Each case is a label, the fields the daemon adds to the state file, and the icon.
 const roomIconCases: [string, Record<string, unknown>, string][] = [
-  ['a local room', { visibility: 'local' }, '\u{f02dc}'],
+  ['a local room', { visibility: 'local' }, '\u{f0379}'],
   ['a network room', { visibility: 'network' }, '\u{f0317}'],
   ['an internet room', { visibility: 'internet' }, '\u{f01e7}'],
   ['a state file without a visibility', {}, '\u{f0ede}'],
