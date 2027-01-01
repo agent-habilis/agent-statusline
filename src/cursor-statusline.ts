@@ -39,12 +39,7 @@ const memoryIcon = '\u{f035b}';
 const directoryIcon = '\u{f0256}';
 const branchIcon = '\u{f062c}';
 const chatIcon = '\u{f0ede}';
-const laptopIcon = '\u{f0322}';
-const desktopIcon = '\u{f01c4}';
-const towerIcon = '\u{f01c5}';
-const serverIcon = '\u{f048b}';
-const miniIcon = '\u{f099f}';
-const unknownComputerIcon = '\u{f0379}';
+const localIcon = '\u{f02dc}';
 const networkIcon = '\u{f0317}';
 const internetIcon = '\u{f01e7}';
 const robotIcon = '\u{f167a}';
@@ -73,32 +68,18 @@ function contractDirectory(directory: string): string {
   return contracted;
 }
 
-// The room's icon tells its visibility; a local room shows the kind of this
-// computer. The daemon writes both fields to the state file.
+// The room's icon tells its visibility, which the daemon writes to the state
+// file.
 function roomIcon(state: any): string {
   switch (state.visibility) {
+    case 'local':
+      return localIcon;
     case 'network':
       return networkIcon;
     case 'internet':
       return internetIcon;
-    case 'local':
-      break;
     default:
       return chatIcon;
-  }
-  switch (state.computer) {
-    case 'laptop':
-      return laptopIcon;
-    case 'desktop':
-      return desktopIcon;
-    case 'tower':
-      return towerIcon;
-    case 'server':
-      return serverIcon;
-    case 'mini':
-      return miniIcon;
-    default:
-      return unknownComputerIcon;
   }
 }
 

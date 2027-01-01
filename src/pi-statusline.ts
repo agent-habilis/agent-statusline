@@ -27,12 +27,7 @@ const ICON_ARROW_UP = "△";
 const ICON_BRANCH = "\u{F062C}"; // 󰘬
 const ICON_MEMORY = "\u{F035B}"; // 󰍛
 const ICON_CHAT = "\u{F0EDE}";
-const ICON_LAPTOP = "\u{F0322}";
-const ICON_DESKTOP = "\u{F01C4}";
-const ICON_TOWER = "\u{F01C5}";
-const ICON_SERVER = "\u{F048B}";
-const ICON_MINI = "\u{F099F}";
-const ICON_UNKNOWN_COMPUTER = "\u{F0379}";
+const ICON_LOCAL = "\u{F02DC}";
 const ICON_NETWORK = "\u{F0317}";
 const ICON_INTERNET = "\u{F01E7}";
 const ICON_CLIPBOARD = "\u{F0192}"; // 󰆒 nf-md-clipboard_text
@@ -176,7 +171,6 @@ interface GossipState {
 	owner_pid?: number;
 	gossip?: string;
 	visibility?: string;
-	computer?: string;
 }
 
 function readGossipState(): GossipState | null {
@@ -274,32 +268,18 @@ function buildSessionSegment(ctx: ExtensionContext): string {
 	);
 }
 
-// The room's icon tells its visibility; a local room shows the kind of this
-// computer. The daemon writes both fields to the state file.
+// The room's icon tells its visibility, which the daemon writes to the state
+// file.
 function roomIcon(state: GossipState): string {
 	switch (state.visibility) {
+		case "local":
+			return ICON_LOCAL;
 		case "network":
 			return ICON_NETWORK;
 		case "internet":
 			return ICON_INTERNET;
-		case "local":
-			break;
 		default:
 			return ICON_CHAT;
-	}
-	switch (state.computer) {
-		case "laptop":
-			return ICON_LAPTOP;
-		case "desktop":
-			return ICON_DESKTOP;
-		case "tower":
-			return ICON_TOWER;
-		case "server":
-			return ICON_SERVER;
-		case "mini":
-			return ICON_MINI;
-		default:
-			return ICON_UNKNOWN_COMPUTER;
 	}
 }
 
