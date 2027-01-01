@@ -580,6 +580,32 @@ describe('role and gossip via ancestor PID (sh -c)', () => {
   });
 });
 
+// Each case is a label, the fields the daemon adds to the state file, and the icon.
+const roomIconCases: [string, Record<string, unknown>, string][] = [
+  ['a local room', { visibility: 'local' }, '\u{f0379}'],
+  ['a network room', { visibility: 'network' }, '\u{f0317}'],
+  ['an internet room', { visibility: 'internet' }, '\u{f01e7}'],
+  ['a state file without a visibility', {}, '\u{f0ede}'],
+  ['an odd visibility', { visibility: 'galaxy' }, '\u{f0ede}'],
+];
+
+describe('room visibility icon', () => {
+  const renderRoom = (fields: Record<string, unknown>) =>
+    withGossipStates([ownedState(fields)], () =>
+      stripAnsi(render(baseSession({ terminal_width: 400 }))),
+    );
+
+  const plainWith = (fields: Record<string, unknown>) =>
+    renderRoom({ nickname: 'me', name: 'fin-lion', peer_count: 3, ...fields });
+
+  test.each(roomIconCases)('%s', (_label, fields, icon) => {
+    const plain = plainWith(fields);
+    expect(plain).toContain(` ${icon} #fin-lion 3 `);
+    // The icon changes; the width of the line does not.
+    expect(Array.from(plain)).toHaveLength(Array.from(plainWith({})).length);
+  });
+});
+
 describe('plug and unplug for agy (isolated HOME)', () => {
   test('plug symlinks agy-statusline.ts and merges settings.json; unplug removes both', () => {
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-statusline-home-'));

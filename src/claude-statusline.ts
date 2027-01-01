@@ -53,12 +53,30 @@ const branchIcon = '\u{f062c}';
 const gaugeIcon = '\u{f029a}';
 const gaugeLowIcon = '\u{f0298}';
 const chatIcon = '\u{f0ede}';
+const localIcon = '\u{f0379}';
+const networkIcon = '\u{f0317}';
+const internetIcon = '\u{f01e7}';
 const robotIcon = '\u{f167a}';
 const peopleIcon = '\u{f0849}';
 const roleIcon = '\u{f05b5}';
 const accountIcon = '\u{f0004}';
 
 // ── Helpers ──────────────────────────────────────────────────────────
+// The room's icon tells its visibility, which the daemon writes to the state
+// file.
+function roomIcon(state: any): string {
+  switch (state.visibility) {
+    case 'local':
+      return localIcon;
+    case 'network':
+      return networkIcon;
+    case 'internet':
+      return internetIcon;
+    default:
+      return chatIcon;
+  }
+}
+
 function readJsonFile(path: string): any | null {
   try {
     return JSON.parse(fs.readFileSync(path, 'utf8'));
@@ -419,7 +437,7 @@ if (gossipState) {
       darkYellowForeground,
       darkYellowBackground,
       `${robotIcon} <${gossipNickname}>`,
-      `${chatIcon} #${gossipName} ${gossipPeerCount}`,
+      `${roomIcon(gossipState)} #${gossipName} ${gossipPeerCount}`,
     );
   }
 }

@@ -27,6 +27,9 @@ const ICON_ARROW_UP = "△";
 const ICON_BRANCH = "\u{F062C}"; // 󰘬
 const ICON_MEMORY = "\u{F035B}"; // 󰍛
 const ICON_CHAT = "\u{F0EDE}";
+const ICON_LOCAL = "\u{F0379}";
+const ICON_NETWORK = "\u{F0317}";
+const ICON_INTERNET = "\u{F01E7}";
 const ICON_CLIPBOARD = "\u{F0192}"; // 󰆒 nf-md-clipboard_text
 const ICON_PLAY = "\u{F040A}"; // 󰐊 nf-md-play
 
@@ -167,6 +170,7 @@ interface GossipState {
 	pid?: number;
 	owner_pid?: number;
 	gossip?: string;
+	visibility?: string;
 }
 
 function readGossipState(): GossipState | null {
@@ -264,7 +268,22 @@ function buildSessionSegment(ctx: ExtensionContext): string {
 	);
 }
 
-function buildGossipSegment(): string | null {
+// The room's icon tells its visibility, which the daemon writes to the state
+// file.
+function roomIcon(state: GossipState): string {
+	switch (state.visibility) {
+		case "local":
+			return ICON_LOCAL;
+		case "network":
+			return ICON_NETWORK;
+		case "internet":
+			return ICON_INTERNET;
+		default:
+			return ICON_CHAT;
+	}
+}
+
+export function buildGossipSegment(): string | null {
 	const s = readGossipState();
 	if (!s) return null;
 
@@ -274,7 +293,7 @@ function buildGossipSegment(): string | null {
 
 	return (
 		`${ansiFg(YELLOW)}${PILL_LEFT}${ansiBg(YELLOW)}${DARK_FG} ${ICON_ROBOT} <${nick}> ${RESET}` +
-		`${ansiFg(YELLOW)}${ansiBg(DYELLOW)}${PILL_RIGHT}${RESET}${ansiBg(DYELLOW)}${DARK_FG} ${ICON_CHAT} #${name} ${peers} ${RESET}${ansiFg(DYELLOW)}${PILL_RIGHT}${RESET}`
+		`${ansiFg(YELLOW)}${ansiBg(DYELLOW)}${PILL_RIGHT}${RESET}${ansiBg(DYELLOW)}${DARK_FG} ${roomIcon(s)} #${name} ${peers} ${RESET}${ansiFg(DYELLOW)}${PILL_RIGHT}${RESET}`
 	);
 }
 
